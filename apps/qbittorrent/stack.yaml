@@ -138,8 +138,8 @@ spec:
             readOnlyRootFilesystem: true
             capabilities: {drop: [ALL]}
           resources:
-            requests: {cpu: 100m, memory: 512Mi}
-            limits: {cpu: "2", memory: 4Gi}
+            requests: {cpu: 250m, memory: 1Gi}
+            limits: {cpu: "3", memory: 10Gi}
           startupProbe: {httpGet: {path: /, port: 8080}, periodSeconds: 5, failureThreshold: 36}
           readinessProbe: {httpGet: {path: /, port: 8080}}
           volumeMounts:

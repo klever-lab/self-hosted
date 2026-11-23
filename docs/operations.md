@@ -12,13 +12,13 @@ Its [short-lived network initializer](seeding.md#vpn-routing-and-pod-security)
 finishes before the application starts. Inspect that init container's logs and
 completion status when startup stops before qBittorrent becomes Ready.
 
-qBittorrent has a 4 GiB memory limit and a 512 MiB request. Its pinned
-libtorrent 1.2 build uses an explicit 2048 MiB disk cache, set by the deployment
-initializer. Keep the cache and container memory budget aligned: the remaining
-allowance accommodates process data, peer buffers and filesystem cache. The
-worker's spinning disk is shared with Jellyfin; increasing concurrent uploads can
-increase random reads and delay other applications. Reassess caching when moving
-to a libtorrent 2 build, which manages disk reads differently.
+qBittorrent has a 10 GiB memory limit (1 GiB request) and a 3 CPU limit. Its pinned
+libtorrent 1.2 build uses an explicit 2048 MiB disk cache (300s TTL, 4 async I/O threads,
+coalesced reads/writes, piece-extent affinity, upload cache suggestions, 64 MiB disk queue,
+and 1000 file-pool slots) plus seedbox-tuned connection, upload-slot, and send-buffer settings
+managed by `apps/qbittorrent/bootstrap.py`. Keeping the container ceiling well above the 2 GiB
+libtorrent cache leaves ample room for the Linux page cache without cgroup reclaim stalls.
+Reassess caching when moving to a libtorrent 2 build, which manages disk reads differently.
 
 ## Seeding and incoming peers
 
@@ -27,19 +27,15 @@ Torrent Queueing**, keep queueing enabled, and save these values:
 
 | Setting | Value |
 | --- | --- |
-| Maximum active downloads | `3` |
+| Maximum active downloads | `4` |
 | Maximum active uploads | `-1` (unlimited) |
 | Maximum active torrents | `-1` (unlimited) |
 
-Keep **Do not count slow torrents in these limits** unchecked to retain the
-three-download limit even when downloads stall. Both unlimited values are needed
-so the combined torrent limit does not constrain seeds. The configuration volume
-retains these settings, and the deployment initializer leaves them unchanged.
-After saving, check that completed, started torrents leave the queued state;
+**Do not count slow torrents in these limits** is enabled (20 KiB/s download/upload threshold)
+so stalled metadata or slow swarms do not block other downloads, while both unlimited upload
+and total values keep completed torrents seeding. `apps/qbittorrent/bootstrap.py` enforces
+these values on startup. After saving, check that completed, started torrents leave the queued state;
 `stalledUP` means they are available to seed but are not currently uploading.
-Applied and verified on 2026-11-16 through qBittorrent's preferences API: active
-uploads and total active torrents are unlimited, while active downloads remain
-limited to three. The configuration volume preserves these values.
 
 The plan agreed on 2026-11-16 is to trial Windscribe's
 [ephemeral port forwarding](https://windscribe.com/knowledge-base/articles/what-is-ephemeral-port-forwarding-and-how-to-use-it)
