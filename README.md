@@ -19,6 +19,10 @@ Guaranine owns the Kubernetes platform. This repository owns the applications.
 - **Friends VPN:** public WireGuard access with a separate client profile per
   device, self-service enrollment at `vpn.klever.lol`, and a dedicated
   Windscribe tunnel for internet traffic.
+- **TV Control Deck (`apps/tv`):** private Tailscale HTTPS web app, shared JSON API,
+  and 24/7 alarm/timer scheduler (`tv.tail3a78b9.ts.net`), paired with the `tv` shell
+  CLI/TUI (`apps/tv/cli.py`), sending Roku ECP commands through `grafana-pi`'s
+  socket-activated proxy.
 
 Each application has its own namespace, storage, access policies, and deployment.
 Deployments use digest-pinned upstream images on existing workers.

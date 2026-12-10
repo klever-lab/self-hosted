@@ -1,0 +1,516 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>TV Control Deck</title>
+<style>
+  :root {
+    --bg: #0c0f14;
+    --card: #151a22;
+    --card-2: #1c232e;
+    --border: #283242;
+    --text: #e8edf5;
+    --muted: #8b99ad;
+    --accent: #38bdf8;
+    --green: #34d399;
+    --amber: #fbbf24;
+    --red: #f87171;
+    --radius: 12px;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    line-height: 1.45;
+  }
+  .wrap { max-width: 1080px; margin: 0 auto; padding: 16px; }
+  header {
+    display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between;
+    background: var(--card); border: 1px solid var(--border); border-radius: var(--radius);
+    padding: 14px 18px; margin-bottom: 16px;
+  }
+  .title-row { display: flex; align-items: center; gap: 10px; }
+  h1 { margin: 0; font-size: 1.15rem; letter-spacing: 0.02em; }
+  .pill {
+    font-size: 0.78rem; font-weight: 600; padding: 3px 10px; border-radius: 999px;
+    background: var(--card-2); border: 1px solid var(--border); color: var(--muted);
+  }
+  .pill.on { color: var(--green); border-color: rgba(52,211,153,.4); }
+  .pill.ready { color: var(--amber); border-color: rgba(251,191,36,.4); }
+  .pill.off { color: var(--red); border-color: rgba(248,113,113,.4); }
+  .meta { color: var(--muted); font-size: 0.85rem; display: flex; flex-wrap: wrap; gap: 12px; align-items: center; }
+
+  .tabs { display: flex; gap: 8px; margin-bottom: 16px; flex-wrap: wrap; }
+  .tab {
+    background: var(--card); border: 1px solid var(--border); color: var(--muted);
+    padding: 9px 16px; border-radius: 10px; cursor: pointer; font-weight: 600; font-size: 0.9rem;
+  }
+  .tab.active { background: var(--accent); color: #06121c; border-color: var(--accent); }
+  .panel { display: none; }
+  .panel.active { display: block; }
+
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; }
+  .card {
+    background: var(--card); border: 1px solid var(--border); border-radius: var(--radius);
+    padding: 16px;
+  }
+  .card h2 { margin: 0 0 12px; font-size: 0.95rem; text-transform: uppercase; letter-spacing: 0.06em; color: var(--accent); }
+
+  button {
+    background: var(--card-2); color: var(--text); border: 1px solid var(--border);
+    border-radius: 9px; padding: 9px 13px; cursor: pointer; font-size: 0.9rem; font-weight: 500;
+    transition: background .12s, border-color .12s, transform .05s;
+  }
+  button:hover { background: #242d3c; border-color: #3a4a63; }
+  button:active { transform: scale(0.98); }
+  button.primary { background: var(--accent); color: #06121c; border-color: var(--accent); font-weight: 600; }
+  button.primary:hover { background: #56c9fa; }
+  button.good { border-color: rgba(52,211,153,.45); color: var(--green); }
+  button.danger { border-color: rgba(248,113,113,.45); color: var(--red); }
+  button.sm { padding: 5px 10px; font-size: 0.8rem; }
+
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .dpad {
+    display: grid; grid-template-columns: repeat(3, 64px); gap: 8px; justify-content: center; margin: 10px 0;
+  }
+  .dpad button { height: 50px; font-size: 1.05rem; }
+  .dpad .ok { background: rgba(56,189,248,.16); border-color: rgba(56,189,248,.5); color: var(--accent); font-weight: 700; }
+
+  input, select {
+    background: var(--bg); color: var(--text); border: 1px solid var(--border);
+    border-radius: 8px; padding: 9px 11px; font-size: 0.9rem; width: 100%;
+  }
+  label { display: block; font-size: 0.8rem; color: var(--muted); margin: 8px 0 4px; }
+  .form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; }
+
+  .item {
+    display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between;
+    background: var(--card-2); border: 1px solid var(--border); border-radius: 10px;
+    padding: 11px 13px; margin-bottom: 8px;
+  }
+  .item-main { min-width: 180px; flex: 1; }
+  .item-title { font-weight: 600; font-size: 0.95rem; }
+  .item-sub { color: var(--muted); font-size: 0.82rem; word-break: break-all; }
+
+  .toast {
+    position: fixed; bottom: 16px; right: 16px; max-width: 420px;
+    background: #10202e; border: 1px solid var(--accent); color: var(--text);
+    padding: 10px 14px; border-radius: 10px; font-size: 0.88rem;
+    box-shadow: 0 10px 28px rgba(0,0,0,.45); opacity: 0; pointer-events: none; transition: opacity .18s;
+  }
+  .toast.show { opacity: 1; }
+  .toast.err { background: #2b1317; border-color: var(--red); color: #fecaca; }
+  .empty { color: var(--muted); font-size: 0.88rem; padding: 8px 0; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <div class="title-row">
+        <h1 id="tv-name">TV Control Deck</h1>
+        <span id="power-pill" class="pill">Connecting…</span>
+      </div>
+      <div class="meta" id="tv-meta">Loading status…</div>
+    </div>
+    <div class="row">
+      <span class="meta" id="clock"></span>
+      <button class="sm" onclick="refresh(true)">Refresh</button>
+    </div>
+  </header>
+
+  <nav class="tabs">
+    <button class="tab active" data-tab="remote">Remote</button>
+    <button class="tab" data-tab="media">Spotify &amp; YouTube</button>
+    <button class="tab" data-tab="alarms">Alarms <span id="alarm-count"></span></button>
+    <button class="tab" data-tab="timers">Timers <span id="timer-count"></span></button>
+  </nav>
+
+  <!-- REMOTE TAB -->
+  <section id="tab-remote" class="panel active">
+    <div class="grid">
+      <div class="card">
+        <h2>Power &amp; Volume</h2>
+        <div class="row" style="margin-bottom:12px">
+          <button class="good" onclick="api('/api/power',{action:'on'})">Power ON</button>
+          <button class="danger" onclick="api('/api/power',{action:'off'})">Power OFF</button>
+        </div>
+        <div class="row" style="margin-bottom:12px">
+          <button onclick="api('/api/volume',{mode:'down',value:1})">Vol −</button>
+          <button onclick="api('/api/volume',{mode:'mute'})">Mute</button>
+          <button onclick="api('/api/volume',{mode:'up',value:1})">Vol +</button>
+          <button onclick="api('/api/volume',{mode:'down',value:5})">−5</button>
+          <button onclick="api('/api/volume',{mode:'up',value:5})">+5</button>
+        </div>
+        <label for="vol-set">Normalize Volume (0–50)</label>
+        <div class="row">
+          <input id="vol-set" type="number" min="0" max="50" value="14" style="max-width:100px" />
+          <button onclick="setVol()">Set Level</button>
+        </div>
+        <label for="tv-text" style="margin-top:14px">Type Text to TV</label>
+        <div class="row">
+          <input id="tv-text" type="text" placeholder="Type search query for active TV box…" style="flex:1" onkeydown="if(event.key==='Enter')sendText()" />
+          <button onclick="sendText()">Send</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>D-Pad &amp; Playback</h2>
+        <div class="dpad">
+          <div></div><button onclick="key('Up')">▲</button><div></div>
+          <button onclick="key('Left')">◀</button><button class="ok" onclick="key('Select')">OK</button><button onclick="key('Right')">▶</button>
+          <div></div><button onclick="key('Down')">▼</button><div></div>
+        </div>
+        <div class="row" style="justify-content:center; margin-top:10px">
+          <button onclick="key('Back')">Back</button>
+          <button onclick="key('Home')">Home</button>
+          <button onclick="key('Info')">Info *</button>
+        </div>
+        <div class="row" style="justify-content:center; margin-top:10px">
+          <button onclick="key('Rev')">⏮ Rev</button>
+          <button class="primary" onclick="key('Play')">⏯ Play / Pause</button>
+          <button onclick="key('Fwd')">Fwd ⏭</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Inputs &amp; Apps</h2>
+        <div class="row" style="margin-bottom:12px">
+          <button class="primary" onclick="api('/api/app',{target:'hdmi1'})">Computer (HDMI 1)</button>
+          <button onclick="api('/api/app',{target:'spotify'})">Spotify</button>
+          <button onclick="api('/api/app',{target:'youtube'})">YouTube</button>
+          <button onclick="api('/api/app',{target:'jellyfin'})">Jellyfin</button>
+        </div>
+        <label>All Installed Apps</label>
+        <div id="apps-list" class="row"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- MEDIA TAB -->
+  <section id="tab-media" class="panel">
+    <div class="grid">
+      <div class="card">
+        <h2>Play Spotify / YouTube Now</h2>
+        <label for="sp-url">Spotify Playlist / Album / Track URL or URI</label>
+        <div class="row">
+          <input id="sp-url" placeholder="https://open.spotify.com/playlist/..." style="flex:1" />
+          <button class="primary" onclick="playSpotify()">Play</button>
+        </div>
+        <label for="yt-url" style="margin-top:12px">YouTube Video or Playlist URL / ID</label>
+        <div class="row">
+          <input id="yt-url" placeholder="https://www.youtube.com/watch?v=... or playlist" style="flex:1" />
+          <button class="primary" onclick="playYouTube()">Play</button>
+        </div>
+        <label for="media-vol" style="margin-top:12px">Optional Volume (0–50, blank = keep current)</label>
+        <input id="media-vol" type="number" min="0" max="50" placeholder="Leave blank" style="max-width:160px" />
+      </div>
+
+      <div class="card">
+        <h2>Saved Presets</h2>
+        <div id="presets-list"></div>
+        <h2 style="margin-top:16px">Add Preset</h2>
+        <div class="form-grid">
+          <div><label>Name</label><input id="pr-name" placeholder="Morning Chill" /></div>
+          <div><label>Type</label>
+            <select id="pr-action">
+              <option value="spotify">Spotify</option>
+              <option value="youtube">YouTube</option>
+              <option value="app">TV App</option>
+            </select>
+          </div>
+          <div><label>Volume (opt)</label><input id="pr-vol" type="number" min="0" max="50" /></div>
+        </div>
+        <label>URL / URI / App ID</label>
+        <div class="row">
+          <input id="pr-target" placeholder="https://open.spotify.com/..." style="flex:1" />
+          <button class="primary" onclick="addPreset()">Save</button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ALARMS TAB -->
+  <section id="tab-alarms" class="panel">
+    <div class="grid">
+      <div class="card">
+        <h2>Named Alarms</h2>
+        <div id="alarms-list"></div>
+      </div>
+      <div class="card">
+        <h2>New Alarm</h2>
+        <div class="form-grid">
+          <div><label>Name</label><input id="al-name" placeholder="Morning" /></div>
+          <div><label>Time (EST)</label><input id="al-time" type="time" value="07:30" /></div>
+          <div><label>Days</label>
+            <select id="al-days" onchange="document.getElementById('al-days-custom').style.display=this.value==='custom'?'block':'none'">
+              <option value="weekdays">Weekdays (Mon–Fri)</option>
+              <option value="daily">Every day</option>
+              <option value="weekends">Weekends (Sat–Sun)</option>
+              <option value="once">Once</option>
+              <option value="custom">Custom days…</option>
+            </select>
+          </div>
+          <div><label>Action</label>
+            <select id="al-action">
+              <option value="spotify">Spotify</option>
+              <option value="youtube">YouTube</option>
+              <option value="app">App / Input</option>
+              <option value="on">Power On</option>
+              <option value="off">Power Off</option>
+            </select>
+          </div>
+        </div>
+        <div id="al-days-custom" style="display:none">
+          <label>Custom Days (e.g. Mon,Wed,Fri)</label>
+          <input id="al-days-text" value="Mon,Wed,Fri" />
+        </div>
+        <label>Target (Spotify/YouTube URL or App ID)</label>
+        <input id="al-target" value="spotify:playlist:032dDV9gW2AntcpPfOAoaS" />
+        <label>Volume (optional 0–50)</label>
+        <div class="row">
+          <input id="al-vol" type="number" min="0" max="50" placeholder="e.g. 14" style="max-width:140px" />
+          <button class="primary" onclick="addAlarm()">Create Alarm</button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TIMERS TAB -->
+  <section id="tab-timers" class="panel">
+    <div class="grid">
+      <div class="card">
+        <h2>Quick Sleep Timer (TV Off)</h2>
+        <div class="row" style="margin-bottom:16px">
+          <button onclick="sleepTimer('15m')">15 min</button>
+          <button onclick="sleepTimer('30m')">30 min</button>
+          <button onclick="sleepTimer('45m')">45 min</button>
+          <button onclick="sleepTimer('1h')">1 hour</button>
+          <button onclick="sleepTimer('2h')">2 hours</button>
+        </div>
+        <h2>Active Timers</h2>
+        <div id="timers-list"></div>
+        <h2 style="margin-top:16px">Recent Activity</h2>
+        <div id="events-list"></div>
+      </div>
+      <div class="card">
+        <h2>Custom Countdown Timer</h2>
+        <div class="form-grid">
+          <div><label>Name</label><input id="tm-name" value="sleep" /></div>
+          <div><label>Fire In</label><input id="tm-dur" value="30m" placeholder="45s, 20m, 1h15m" /></div>
+          <div><label>Action</label>
+            <select id="tm-action">
+              <option value="off">Power Off</option>
+              <option value="spotify">Spotify</option>
+              <option value="youtube">YouTube</option>
+              <option value="app">App / Input</option>
+              <option value="on">Power On</option>
+            </select>
+          </div>
+          <div><label>Volume (opt)</label><input id="tm-vol" type="number" min="0" max="50" /></div>
+        </div>
+        <label>Target (optional URL / App ID)</label>
+        <div class="row">
+          <input id="tm-target" placeholder="Optional for Spotify/YouTube/App" style="flex:1" />
+          <button class="primary" onclick="addTimer()">Start Timer</button>
+        </div>
+      </div>
+    </div>
+  </section>
+</div>
+<div id="toast" class="toast"></div>
+
+<script>
+let STATE = null;
+let toastTimer = null;
+
+function showToast(msg, isErr=false) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.className = 'toast show' + (isErr ? ' err' : '');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove('show'), 3200);
+}
+
+async function api(path, body=null, method=null) {
+  const opts = { method: method || (body !== null ? 'POST' : 'GET'), headers: {} };
+  if (body !== null) {
+    opts.headers['Content-Type'] = 'application/json';
+    opts.body = JSON.stringify(body);
+  }
+  try {
+    const r = await fetch(path, opts);
+    const data = await r.json();
+    if (!r.ok || data.ok === false) throw new Error(data.error || ('HTTP ' + r.status));
+    if (data.message) showToast(data.message);
+    if (opts.method !== 'GET') setTimeout(() => refresh(false), 350);
+    return data;
+  } catch (e) {
+    showToast(e.message, true);
+    throw e;
+  }
+}
+
+const key = (k) => api('/api/key', { key: k, count: 1 });
+const setVol = () => api('/api/volume', { mode: 'set', value: Number(document.getElementById('vol-set').value) });
+const sendText = () => {
+  const el = document.getElementById('tv-text');
+  if (!el.value.trim()) return;
+  api('/api/type', { text: el.value });
+  el.value = '';
+};
+const optVol = (id) => { const v = document.getElementById(id).value.trim(); return v === '' ? null : Number(v); };
+const playSpotify = () => api('/api/spotify', { target: document.getElementById('sp-url').value, volume: optVol('media-vol') });
+const playYouTube = () => api('/api/youtube', { target: document.getElementById('yt-url').value, volume: optVol('media-vol') });
+const sleepTimer = (dur) => api('/api/timers', { name: 'sleep', duration: dur, action: 'off' });
+
+async function addPreset() {
+  await api('/api/presets', {
+    name: document.getElementById('pr-name').value,
+    action: document.getElementById('pr-action').value,
+    target: document.getElementById('pr-target').value,
+    volume: optVol('pr-vol'),
+  });
+  document.getElementById('pr-name').value = '';
+  document.getElementById('pr-target').value = '';
+}
+
+async function addAlarm() {
+  const dSel = document.getElementById('al-days').value;
+  const days = dSel === 'custom' ? document.getElementById('al-days-text').value : dSel;
+  await api('/api/alarms', {
+    name: document.getElementById('al-name').value,
+    time: document.getElementById('al-time').value,
+    days,
+    action: document.getElementById('al-action').value,
+    target: document.getElementById('al-target').value,
+    volume: optVol('al-vol'),
+  });
+  document.getElementById('al-name').value = '';
+}
+
+async function renameAlarm(slug, current) {
+  const next = prompt('New alarm name:', current);
+  if (next && next.trim() && next.trim() !== current) {
+    await api('/api/alarms/' + encodeURIComponent(slug), { name: next.trim() }, 'PATCH');
+  }
+}
+
+async function addTimer() {
+  await api('/api/timers', {
+    name: document.getElementById('tm-name').value,
+    duration: document.getElementById('tm-dur').value,
+    action: document.getElementById('tm-action').value,
+    target: document.getElementById('tm-target').value,
+    volume: optVol('tm-vol'),
+  });
+}
+
+function fmtSec(s) {
+  s = Math.max(0, Math.floor(s || 0));
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
+  return h ? `${h}h ${String(m).padStart(2,'0')}m ${String(sec).padStart(2,'0')}s` : `${m}m ${String(sec).padStart(2,'0')}s`;
+}
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+function render(s) {
+  STATE = s;
+  document.getElementById('clock').textContent = s.time || '';
+  const pill = document.getElementById('power-pill');
+  const meta = document.getElementById('tv-meta');
+  if (s.tv && s.tv.reachable) {
+    document.getElementById('tv-name').textContent = s.tv.name || 'Roku TV';
+    const pm = s.tv.power_mode || 'Unknown';
+    pill.textContent = pm;
+    pill.className = 'pill ' + (pm === 'PowerOn' ? 'on' : 'ready');
+    const app = (s.tv.active_app && s.tv.active_app.name) || 'Home';
+    const pl = s.tv.player || {};
+    const ptxt = (pl.state === 'play' || pl.state === 'pause') ? `${pl.state} (${fmtSec((pl.position_ms||0)/1000)})` : (pl.state || 'idle');
+    meta.textContent = `App: ${app}  •  Player: ${ptxt}`;
+  } else {
+    pill.textContent = 'Unreachable';
+    pill.className = 'pill off';
+    meta.textContent = (s.tv && s.tv.error) || 'Could not reach TV through grafana-pi';
+  }
+
+  document.getElementById('alarm-count').textContent = s.alarms.length ? `(${s.alarms.length})` : '';
+  document.getElementById('timer-count').textContent = s.timers.length ? `(${s.timers.length})` : '';
+
+  const appsEl = document.getElementById('apps-list');
+  appsEl.innerHTML = (s.apps || []).map(a =>
+    `<button class="sm" onclick="api('/api/app',{target:'${esc(a.id)}'})">${esc(a.name)}</button>`
+  ).join('') || '<div class="empty">No apps loaded</div>';
+
+  const prEl = document.getElementById('presets-list');
+  prEl.innerHTML = (s.presets || []).map(p => `
+    <div class="item">
+      <div class="item-main">
+        <div class="item-title">${esc(p.name)}</div>
+        <div class="item-sub">${esc(p.action)} • ${esc(p.target)}${p.volume!=null?' • vol '+p.volume:''}</div>
+      </div>
+      <div class="row">
+        <button class="sm primary" onclick="api('/api/presets/${encodeURIComponent(p.slug)}/run',{})">Play</button>
+        <button class="sm danger" onclick="api('/api/presets/${encodeURIComponent(p.slug)}',null,'DELETE')">Delete</button>
+      </div>
+    </div>`).join('') || '<div class="empty">No presets saved yet.</div>';
+
+  const alEl = document.getElementById('alarms-list');
+  alEl.innerHTML = (s.alarms || []).map(a => `
+    <div class="item">
+      <div class="item-main">
+        <div class="item-title">${esc(a.name)} <span class="pill ${a.enabled?'on':'off'}">${a.enabled?'ON':'OFF'}</span></div>
+        <div class="item-sub">${esc(a.days)} @ ${esc(a.time)} • ${esc(a.action)}${a.target?' '+esc(a.target):''}${a.volume!=null?' • vol '+a.volume:''}</div>
+        ${a.next_trigger ? `<div class="item-sub">Next: ${esc(a.next_trigger)}</div>` : ''}
+      </div>
+      <div class="row">
+        <button class="sm" onclick="api('/api/alarms/${encodeURIComponent(a.slug)}',{enabled:${!a.enabled}},'PATCH')">${a.enabled?'Disable':'Enable'}</button>
+        <button class="sm" onclick="api('/api/alarms/${encodeURIComponent(a.slug)}/test',{})">Test</button>
+        <button class="sm" onclick="renameAlarm('${esc(a.slug)}','${esc(a.name)}')">Rename</button>
+        <button class="sm danger" onclick="api('/api/alarms/${encodeURIComponent(a.slug)}',null,'DELETE')">Delete</button>
+      </div>
+    </div>`).join('') || '<div class="empty">No alarms configured yet.</div>';
+
+  const tmEl = document.getElementById('timers-list');
+  tmEl.innerHTML = (s.timers || []).map(t => `
+    <div class="item">
+      <div class="item-main">
+        <div class="item-title">${esc(t.name)} — in ${fmtSec(t.remaining_s)}</div>
+        <div class="item-sub">Fires at ${esc((t.fire_at||'').slice(11,19))} • ${esc(t.action)}${t.target?' '+esc(t.target):''}</div>
+      </div>
+      <button class="sm danger" onclick="api('/api/timers/${encodeURIComponent(t.slug)}',null,'DELETE')">Cancel</button>
+    </div>`).join('') || '<div class="empty">No active timers.</div>';
+
+  const evEl = document.getElementById('events-list');
+  evEl.innerHTML = (s.events || []).slice(0, 6).map(e =>
+    `<div class="item-sub" style="margin-bottom:4px;color:${e.ok?'var(--muted)':'var(--red)'}">[${esc(e.time.slice(11,19))}] <b>${esc(e.source)}</b>: ${esc(e.message)}</div>`
+  ).join('') || '<div class="empty">No activity yet.</div>';
+}
+
+async function refresh(full=false) {
+  try {
+    const r = await fetch('/api/state' + (full ? '' : '?fast=1'));
+    const data = await r.json();
+    if (data.ok) render(data);
+  } catch (e) {}
+}
+
+document.querySelectorAll('.tab').forEach(btn => {
+  btn.addEventListener('click', () => {
+    document.querySelectorAll('.tab').forEach(b => b.classList.remove('active'));
+    document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
+    btn.classList.add('active');
+    document.getElementById('tab-' + btn.dataset.tab).classList.add('active');
+  });
+});
+
+refresh(true);
+setInterval(() => refresh(false), 5000);
+</script>
+</body>
+</html>

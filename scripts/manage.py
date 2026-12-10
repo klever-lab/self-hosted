@@ -26,7 +26,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'integrations/books'))
 STATE = Path(os.environ.get('SELF_HOSTED_OPERATOR_DIR', Path.home() / '.local/state/self-hosted')).expanduser().resolve()
 GUARANINE = Path(os.environ.get('GUARANINE_OPERATOR_DIR', Path.home() / '.local/state/guaranine-kairos')).expanduser()
-APPS = ('qbittorrent', 'calibre-web', 'sabnzbd')
+APPS = ('qbittorrent', 'calibre-web', 'sabnzbd', 'tv')
+BOOKS_APPS = ('qbittorrent', 'calibre-web', 'sabnzbd')
 ADMISSION_KINDS = ('ValidatingAdmissionPolicy', 'ValidatingAdmissionPolicyBinding')
 os.environ.setdefault('KUBECTL_REMOTE_COMMAND_WEBSOCKETS', 'false')
 
@@ -211,7 +212,7 @@ def vpn(cfg):
 
 def gateway(cfg, app):
     upstream = {'qbittorrent': 'http://qbittorrent:8080', 'calibre-web': 'http://127.0.0.1:8080',
-                'sabnzbd': 'http://sabnzbd:8080'}[app]
+                'sabnzbd': 'http://sabnzbd:8080', 'tv': 'http://tv:8080'}[app]
     serve = {'TCP': {'443': {'HTTPS': True}},
              'Web': {'${TS_CERT_DOMAIN}:443': {'Handlers': {'/': {'Proxy': upstream}}}},
              'AllowFunnel': {'${TS_CERT_DOMAIN}:443': False}}
@@ -316,8 +317,9 @@ def check_admission(items):
 
 
 def deploy(cfg, selected):
-    access = load('access.json')
-    storage = books_storage_config()
+    needs_books = any(app in BOOKS_APPS for app in selected)
+    access = load('access.json') if needs_books else {}
+    storage = books_storage_config() if needs_books else {}
     book_credentials = {}
     if 'calibre-web' in selected:
         book_credentials['calibre-web'] = {'calibre-password': access['import-password']}
@@ -354,6 +356,15 @@ def deploy(cfg, selected):
     initial = [obj for obj in items if obj['kind'] not in ('Namespace', 'Deployment', 'CronJob', *ADMISSION_KINDS)]
     apply(initial)
     for app in selected:
+        if app == 'tv':
+            domain = cfg['hostnames'][app] + '.' + cfg['dns_suffix']
+            fingerprints[app] = hashlib.sha256(
+                domain.encode()
+                + (ROOT / 'apps/tv/server.py').read_bytes()
+                + (ROOT / 'apps/tv/index.html').read_bytes()).hexdigest()
+            apply([gateway(cfg, app)])
+            enroll(app)
+            continue
         values = {'username': access[app]['username'], 'password': access[app]['password']}
         if app == 'calibre-web':
             values['import-password'] = access['import-password']
@@ -440,7 +451,7 @@ def backup(cfg):
             private_file(destination / 'usenet.json', (STATE / 'usenet.json').read_text())
         checksums = {}
         for app in apps:
-            names = ['credentials', 'tailscale-state', 'book-importer', 'books-s3']
+            names = ['tailscale-state'] if app == 'tv' else ['credentials', 'tailscale-state', 'book-importer', 'books-s3']
             if app == 'qbittorrent':
                 names += ['wireguard']
             state = kube('-n', app, 'get', 'secret', *names, '--ignore-not-found', '-o', 'json').stdout.decode()
@@ -448,7 +459,7 @@ def backup(cfg):
             deployment = json.loads(kube('-n', app, 'get', 'deployment', app, '-o', 'json').stdout)
             volumes = {volume['name']: volume['persistentVolumeClaim']['claimName']
                        for volume in deployment['spec']['template']['spec']['volumes']
-                       if volume['name'] in ('config', 'library')}
+                       if volume['name'] in ('config', 'library', 'data')}
             pod_name = 'state-backup-' + secrets.token_hex(3)
             pod = {'apiVersion': 'v1', 'kind': 'Pod', 'metadata': {'name': pod_name, 'namespace': app},
                 'spec': {'restartPolicy': 'Never', 'automountServiceAccountToken': False,
@@ -545,8 +556,8 @@ def main():
         tailnet = json.loads(run(['tailscale', 'status', '--json']).stdout)['CurrentTailnet']
         cfg = {'dns_suffix': tailnet['MagicDNSSuffix'],
                'wireguard_profile': str(Path(args.wireguard_profile).expanduser().resolve()),
-               'hostnames': {'qbittorrent': 'qbittorrent', 'calibre-web': 'books', 'sabnzbd': 'usenet'}}
-        access = {app: {'username': args.username, 'password': secrets.token_urlsafe(24)} for app in APPS}
+               'hostnames': {'qbittorrent': 'qbittorrent', 'calibre-web': 'books', 'sabnzbd': 'usenet', 'tv': 'tv'}}
+        access = {app: {'username': args.username, 'password': secrets.token_urlsafe(24)} for app in BOOKS_APPS}
         access['sabnzbd'].update({name: secrets.token_hex(16) for name in ('api-key', 'nzb-key')})
         access['import-password'] = secrets.token_urlsafe(32)
         private_file(STATE / 'config.json', json.dumps(cfg, indent=2) + '\n')
@@ -555,6 +566,7 @@ def main():
         return
     cfg = load('config.json')
     cfg['hostnames'].setdefault('sabnzbd', 'usenet')
+    cfg['hostnames'].setdefault('tv', 'tv')
     selected = (args.app,) if getattr(args, 'app', None) else APPS
     if args.command == 'render':
         print(yaml.safe_dump_all(objects(selected, cfg), sort_keys=False))
