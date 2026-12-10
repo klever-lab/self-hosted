@@ -359,6 +359,8 @@ class TVServerHTTPAndCLITests(unittest.TestCase):
                 {'id': '22297', 'type': 'appl', 'name': 'Spotify Music'},
                 {'id': '551012', 'type': 'appl', 'name': 'Apple TV'},
             ]),
+            patch.object(tv_server, 'ensure_power_on', return_value=None),
+            patch.object(tv_server, 'get_media_player', return_value={'state': 'play', 'error': False, 'position_ms': 1000, 'duration_ms': 0}),
             patch.object(tv_server, 'ecp_post', return_value=None),
         ]
         for p in patches:
@@ -499,11 +501,22 @@ class TVServerHTTPAndCLITests(unittest.TestCase):
         self.assertIn('[fav]', out)
 
         rc, out = run([
-            'preset', 'add', 'Severance', '--action', 'show',
+            'preset', 'add', '--action', 'show',
             '--target', 'https://tv.apple.com/us/show/severance/umc.cmc.1srk2goyh2q2zdxcx605w8vtx',
             '--favorite',
         ])
         self.assertEqual(rc, 0)
+        self.assertIn("Saved preset 'Severance'", out)
+
+        rc, out = run([
+            'preset', 'add', '--action', 'spotify',
+            '--target', 'https://open.spotify.com/playlist/032dDV9gW2AntcpPfOAoaS',
+        ])
+        self.assertEqual(rc, 0)
+        self.assertIn("Saved preset 'Rap, Modern + 3'", out)
+        rc, _ = run(['preset', 'rm', 'Rap, Modern + 3'])
+        self.assertEqual(rc, 0)
+
         rc, out = run(['preset', 'unfavorite', 'Severance'])
         self.assertEqual(rc, 0)
         rc, out = run(['preset', 'favorite', 'Severance'])
@@ -513,7 +526,20 @@ class TVServerHTTPAndCLITests(unittest.TestCase):
         self.assertIn('[fav] Severance', out)
         rc, _ = run(['preset', 'run', 'Severance'])
         self.assertEqual(rc, 0)
-        rc, _ = run(['preset', 'rm', 'Severance'])
+
+        rc, out = run([
+            'preset', 'edit', 'Severance', '--name', 'Severance S2',
+            '--volume', '16', '--no-favorite',
+        ])
+        self.assertEqual(rc, 0)
+        self.assertIn('Severance S2', out)
+        rc, out = run(['preset', 'list'])
+        self.assertEqual(rc, 0)
+        self.assertIn('Severance S2', out)
+        self.assertIn('vol=16', out)
+        self.assertNotIn('[fav] Severance S2', out)
+
+        rc, _ = run(['preset', 'rm', 'Severance S2'])
         self.assertEqual(rc, 0)
 
         rc, _ = run(['alarm', 'rm', 'Custom Mix'])

@@ -583,7 +583,7 @@ def resolve_show_poster(query: str) -> dict | None:
         return None
 
     img = payload.get("image") or {}
-    thumb = sanitize_thumbnail_url(str(img.get("medium") or img.get("original") or ""))
+    thumb = sanitize_thumbnail_url(str(img.get("original") or img.get("medium") or ""))
     net = ((payload.get("network") or payload.get("webChannel") or {}).get("name") or "").strip()[:80]
     meta = {
         "title": str(payload.get("name") or q).strip()[:160],
@@ -1456,22 +1456,46 @@ class TVHandler(BaseHTTPRequestHandler):
         record_event("timer", f"Set '{name}' -> {action} at {fire_dt.strftime('%H:%M:%S')}")
         return {"ok": True, "timer": timer, "message": f"Timer '{name}' set for {fire_dt.strftime('%H:%M:%S')} ({action})"}
 
+    @staticmethod
+    def _derive_preset_name(raw_name: str, action: str, target: str, meta: dict | None, show_info: dict | None = None) -> str:
+        derived = raw_name.strip()
+        if not derived:
+            derived = ((meta or {}).get("title") or "").strip()
+            if not derived and show_info:
+                derived = show_info["slug_title"] or show_info["provider_name"]
+            if not derived and action == "app":
+                try:
+                    _, derived = resolve_app_id(target)
+                except (ValueError, OSError, RuntimeError, ET.ParseError):
+                    derived = target
+            if not derived:
+                derived = f"{action.title()} {target[-12:]}"
+        return clean_name(derived[:MAX_NAME_LEN])
+
     def _post_preset(self, body: dict) -> dict:
-        name = clean_name(str(body.get("name", "")))
-        slug = slugify(name)
         action = str(body.get("action", "")).strip().lower()
         if action not in VALID_PRESET_ACTIONS:
             raise ValueError("Preset type must be spotify, youtube, show, or app")
         target = str(body.get("target", "")).strip()
         if not target:
             raise ValueError("Enter a URL, URI, or app ID")
+        show_info = None
         if action == "spotify":
             target = parse_spotify_target(target)
         elif action == "youtube":
             parse_youtube_descriptor(target)
         elif action == "show":
-            parse_show_target(target)
-        preset = attach_meta({
+            show_info = parse_show_target(target)
+
+        raw_name = str(body.get("name", "")).strip()
+        try:
+            meta = resolve_media_preview(action, target, hint_name=raw_name)
+        except ValueError:
+            meta = None
+
+        name = self._derive_preset_name(raw_name, action, target, meta, show_info)
+        slug = slugify(name)
+        preset = {
             "name": name,
             "slug": slug,
             "action": action,
@@ -1479,7 +1503,12 @@ class TVHandler(BaseHTTPRequestHandler):
             "shuffle": bool(body.get("shuffle", False)) if action in ("spotify", "youtube") else False,
             "favorite": bool(body.get("favorite", False)),
             "volume": parse_optional_volume(body.get("volume")),
-        })
+        }
+        if meta:
+            preset["title"] = meta["title"]
+            preset["author"] = meta["author"]
+            preset["thumbnail"] = meta["thumbnail"]
+            preset["kind"] = meta["kind"]
         with STATE_LOCK:
             presets = load_json(PRESETS_FILE, DEFAULT_PRESETS)
             if slug not in presets and len(presets) >= MAX_PRESETS:
@@ -1570,8 +1599,17 @@ class TVHandler(BaseHTTPRequestHandler):
                 p["shuffle"] = bool(body["shuffle"]) if p["action"] in ("spotify", "youtube") else False
             if "volume" in body:
                 p["volume"] = parse_optional_volume(body["volume"])
-            if "name" in body and str(body["name"]).strip():
-                new_name = clean_name(str(body["name"]))
+            if "name" in body:
+                raw_name = str(body["name"]).strip()
+                if raw_name:
+                    new_name = clean_name(raw_name[:MAX_NAME_LEN])
+                else:
+                    show_info = parse_show_target(p["target"]) if p["action"] == "show" else None
+                    try:
+                        meta = resolve_media_preview(p["action"], p["target"], hint_name="")
+                    except ValueError:
+                        meta = None
+                    new_name = self._derive_preset_name("", p["action"], p["target"], meta, show_info)
                 new_slug = slugify(new_name)
                 if new_slug != old_slug:
                     if new_slug in presets:
@@ -1583,7 +1621,8 @@ class TVHandler(BaseHTTPRequestHandler):
                     presets[old_slug] = p
                 if p.get("name") != new_name:
                     p["name"] = new_name
-                    refresh_meta = p["action"] == "show"
+                    if p["action"] == "show":
+                        refresh_meta = True
             else:
                 presets[old_slug] = p
             if refresh_meta:

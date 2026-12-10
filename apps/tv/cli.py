@@ -351,7 +351,7 @@ class TVApp:
             self.stdscr.addnstr(top + idx, 2, text, w - 4, (curses.color_pair(2) | curses.A_BOLD) if heading else curses.color_pair(1))
 
     def _draw_media(self, top: int, bot: int, w: int) -> None:
-        self.stdscr.addnstr(top, 2, "SAVED PRESETS  (Enter: Play | f: Favorite | s: Play Spotify | y: Play YouTube | a: Add | d: Delete)", w - 4, curses.color_pair(2) | curses.A_BOLD)
+        self.stdscr.addnstr(top, 2, "SAVED PRESETS  (Enter: Play | E: Edit | f: Favorite | s: Spotify | y: YouTube | a: Add | d: Delete)", w - 4, curses.color_pair(2) | curses.A_BOLD)
         if not self.presets:
             self.stdscr.addnstr(top + 2, 4, "No presets saved yet. Press 'a' to add one, or 's'/'y' to play a URL now.", w - 6, curses.color_pair(5))
             return
@@ -558,8 +558,8 @@ class TVApp:
         self.send("POST", "/api/timers", {"name": name, "duration": dur, "action": action, "target": target, "shuffle": shuffle})
 
     def wizard_new_preset(self) -> None:
-        name = self.prompt_input("Preset Name", hint="e.g. Chill Lofi, Morning Jazz, Severance")
-        if not name:
+        name = self.prompt_input("Preset Name", hint="Optional — leave blank to auto-name from the media title")
+        if name is None:
             return
         action = self.prompt_choice("Preset Type", [
             ("spotify", "Spotify playlist / album / track"),
@@ -586,6 +586,54 @@ class TVApp:
             "favorite": fav == "yes",
             "volume": int(vol_str) if vol_str.strip() else None,
         })
+
+    def wizard_edit_preset(self, preset: dict) -> None:
+        field = self.prompt_choice(f"Edit Preset '{preset['name']}'", [
+            ("name", f"Name ({preset['name']})"),
+            ("target", f"Target ({preset['action']}: {preset.get('target', '')})"),
+            ("volume", f"Volume ({preset['volume'] if preset.get('volume') is not None else 'unchanged'})"),
+            ("shuffle", f"Shuffle playlist ({'On' if preset.get('shuffle') else 'Off'})"),
+            ("favorite", f"Pinned to Favorites ({'Yes' if preset.get('favorite') else 'No'})"),
+        ])
+        if not field:
+            return
+        patch_body: dict = {}
+        if field == "name":
+            val = self.prompt_input("Preset Name", default=preset["name"], hint="Leave blank to auto-name from media title")
+            if val is None:
+                return
+            patch_body["name"] = val
+        elif field == "target":
+            action = self.prompt_choice("Preset Type", [
+                ("spotify", "Spotify playlist / album / track"),
+                ("youtube", "YouTube video / playlist"),
+                ("show", "TV Show / Movie deep link"),
+                ("app", "TV App / HDMI Input"),
+            ])
+            if not action:
+                return
+            tgt = self.prompt_input("URL / URI / App ID", default=preset.get("target", ""))
+            if not tgt:
+                return
+            patch_body["action"] = action
+            patch_body["target"] = tgt
+        elif field == "volume":
+            cur = "" if preset.get("volume") is None else str(preset["volume"])
+            val = self.prompt_input("Volume (0-50, blank to clear)", default=cur)
+            if val is None:
+                return
+            patch_body["volume"] = int(val) if val.strip() else None
+        elif field == "shuffle":
+            sh = self.prompt_choice("Shuffle playlist?", [("yes", "Yes"), ("no", "No")])
+            if not sh:
+                return
+            patch_body["shuffle"] = sh == "yes"
+        elif field == "favorite":
+            fv = self.prompt_choice("Pin to Favorites gallery?", [("yes", "Yes"), ("no", "No")])
+            if not fv:
+                return
+            patch_body["favorite"] = fv == "yes"
+        self.send("PATCH", f"/api/presets/{urllib.parse.quote(preset['slug'])}", patch_body)
 
     def run(self) -> None:
         curses.curs_set(0)
@@ -680,6 +728,8 @@ class TVApp:
                         self.send("POST", f"/api/{kind}", {"target": url})
                 elif ch == ord("a"):
                     self.wizard_new_preset()
+                elif ch == ord("E") and self.presets:
+                    self.wizard_edit_preset(self.presets[self.sel[1]])
                 elif ch == ord("f") and self.presets:
                     p = self.presets[self.sel[1]]
                     self.send("PATCH", f"/api/presets/{urllib.parse.quote(p['slug'])}", {"favorite": not p.get("favorite")})
@@ -825,12 +875,23 @@ def build_parser(base_url: str) -> argparse.ArgumentParser:
     psub = p_pr.add_subparsers(dest="pcmd", required=True)
     psub.add_parser("list")
     pp_add = psub.add_parser("add")
-    pp_add.add_argument("name")
+    pp_add.add_argument("name", nargs="?", default="")
     pp_add.add_argument("--action", choices=["spotify", "youtube", "show", "app"], required=True)
     pp_add.add_argument("--target", required=True)
     pp_add.add_argument("--shuffle", action="store_true")
     pp_add.add_argument("--favorite", action="store_true")
     pp_add.add_argument("--volume", type=int, default=None)
+
+    pp_edit = psub.add_parser("edit")
+    pp_edit.add_argument("target_name")
+    pp_edit.add_argument("--name", default=None)
+    pp_edit.add_argument("--action", choices=["spotify", "youtube", "show", "app"], default=None)
+    pp_edit.add_argument("--target", default=None)
+    pp_edit.add_argument("--shuffle", action=argparse.BooleanOptionalAction, default=None)
+    pp_edit.add_argument("--favorite", action=argparse.BooleanOptionalAction, default=None)
+    pp_edit.add_argument("--volume", type=int, default=None)
+    pp_edit.add_argument("--clear-volume", action="store_true")
+
     for op in ("run", "rm", "favorite", "unfavorite"):
         p_op = psub.add_parser(op)
         p_op.add_argument("name")
@@ -1029,6 +1090,25 @@ def run_cli(args: argparse.Namespace, client: APIClient) -> int:
                 "name": args.name, "action": args.action, "target": args.target,
                 "shuffle": args.shuffle, "favorite": args.favorite, "volume": args.volume,
             }))
+        if args.pcmd == "edit":
+            patch_body: dict = {}
+            if args.name is not None:
+                patch_body["name"] = args.name
+            if args.action is not None:
+                patch_body["action"] = args.action
+            if args.target is not None:
+                patch_body["target"] = args.target
+            if args.shuffle is not None:
+                patch_body["shuffle"] = args.shuffle
+            if args.favorite is not None:
+                patch_body["favorite"] = args.favorite
+            if args.clear_volume:
+                patch_body["volume"] = None
+            elif args.volume is not None:
+                patch_body["volume"] = args.volume
+            if not patch_body:
+                return done(False, {"error": "Provide at least one field to update (e.g. --name, --action, --target, --volume, --favorite)"})
+            return done(*client.call("PATCH", f"/api/presets/{urllib.parse.quote(args.target_name)}", patch_body))
         if args.pcmd in ("favorite", "unfavorite"):
             return done(*client.call("PATCH", f"/api/presets/{urllib.parse.quote(args.name)}", {"favorite": args.pcmd == "favorite"}))
         if args.pcmd == "run":

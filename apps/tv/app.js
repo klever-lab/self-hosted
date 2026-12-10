@@ -8,6 +8,7 @@
   let state = null;
   let activeTab = "remote";
   let editingAlarmSlug = "";
+  let editingPresetSlug = "";
   let dialogInvokers = new WeakMap();
   const toastHistory = [];
 
@@ -1220,33 +1221,78 @@
   });
 
   $("fav-prev").addEventListener("click", () => {
-    $("favorites-gallery").scrollBy({ left: -360, behavior: reducedMotion() ? "auto" : "smooth" });
+    $("favorites-gallery").scrollBy({ left: -592, behavior: reducedMotion() ? "auto" : "smooth" });
   });
   $("fav-next").addEventListener("click", () => {
-    $("favorites-gallery").scrollBy({ left: 360, behavior: reducedMotion() ? "auto" : "smooth" });
+    $("favorites-gallery").scrollBy({ left: 592, behavior: reducedMotion() ? "auto" : "smooth" });
   });
+
+  function enterPresetEditMode(preset) {
+    editingPresetSlug = preset.slug;
+    $("pr-form-title").textContent = "Edit Preset";
+    $("btn-preset-submit").textContent = "Save Changes";
+    $("btn-preset-cancel").hidden = false;
+    $("pr-name").value = preset.name || "";
+    setComboboxValue("pr-action", preset.action || "spotify");
+    $("pr-target").value = preset.target || "";
+    $("pr-vol").value = preset.volume != null ? String(preset.volume) : "";
+    $("pr-shuffle").checked = Boolean(preset.shuffle);
+    $("pr-favorite").checked = Boolean(preset.favorite);
+    setFieldError("pr-name", "pr-name-err", "");
+    setFieldError("pr-target", "pr-target-err", "");
+    triggerPresetPreview(true);
+    if (state) render(state);
+    $("form-preset").scrollIntoView({ behavior: reducedMotion() ? "auto" : "smooth", block: "nearest" });
+    $("pr-name").focus();
+  }
+
+  function exitPresetEditMode() {
+    editingPresetSlug = "";
+    $("pr-form-title").textContent = "Add Preset";
+    $("btn-preset-submit").textContent = "Save Preset";
+    $("btn-preset-cancel").hidden = true;
+    $("pr-name").value = "";
+    setComboboxValue("pr-action", "spotify");
+    $("pr-target").value = "";
+    $("pr-vol").value = "";
+    $("pr-shuffle").checked = false;
+    $("pr-favorite").checked = false;
+    setFieldError("pr-name", "pr-name-err", "");
+    setFieldError("pr-target", "pr-target-err", "");
+    renderLivePreview($("pr-preview"), null);
+    if (state) render(state);
+  }
+
+  $("btn-preset-cancel").addEventListener("click", exitPresetEditMode);
 
   $("form-preset").addEventListener("submit", (e) => {
     e.preventDefault();
     const name = $("pr-name").value.trim();
     const target = $("pr-target").value.trim();
-    if (!name) { setFieldError("pr-name", "pr-name-err", "Enter a preset name"); $("pr-name").focus(); return; }
+    setFieldError("pr-name", "pr-name-err", "");
     if (!target) { setFieldError("pr-target", "pr-target-err", "Enter a URL, URI, or app ID"); $("pr-target").focus(); return; }
-    const btn = e.currentTarget.querySelector('button[type="submit"]');
+    const btn = $("btn-preset-submit");
+    const targetSlug = editingPresetSlug;
+    const path = targetSlug ? `/api/presets/${encodeURIComponent(targetSlug)}` : "/api/presets";
+    const method = targetSlug ? "PATCH" : "POST";
     withButtonLoading(btn, "Saving…", () =>
-      api("/api/presets", {
+      api(path, {
         name, action: $("pr-action").value, target,
         volume: optVol("pr-vol"), shuffle: $("pr-shuffle").checked,
         favorite: $("pr-favorite").checked,
-      }).then(() => {
+      }, method)
+    ).then(() => {
+      if (targetSlug) {
+        exitPresetEditMode();
+      } else {
         $("pr-name").value = "";
         $("pr-target").value = "";
         $("pr-vol").value = "";
         $("pr-shuffle").checked = false;
         $("pr-favorite").checked = false;
         renderLivePreview($("pr-preview"), null);
-      })
-    );
+      }
+    });
   });
 
   $("form-alarm").addEventListener("submit", (e) => {
@@ -1392,6 +1438,12 @@
           sh.textContent = "Shuffle";
           titleRow.appendChild(sh);
         }
+        if (p.slug === editingPresetSlug) {
+          const ed = document.createElement("span");
+          ed.className = "badge badge-caution";
+          ed.textContent = "Editing";
+          titleRow.appendChild(ed);
+        }
 
         const sub = document.createElement("div");
         sub.className = p.title ? "media-sub" : "record-mono";
@@ -1424,23 +1476,34 @@
         playBtn.className = "btn btn-primary";
         playBtn.textContent = "Play";
         playBtn.addEventListener("click", () => withButtonLoading(playBtn, "Playing…", () => api(`/api/presets/${encodeURIComponent(p.slug)}/run`, {})));
+        const editBtn = document.createElement("button");
+        editBtn.type = "button";
+        editBtn.className = "btn btn-secondary";
+        editBtn.textContent = "Edit";
+        editBtn.addEventListener("click", () => enterPresetEditMode(p));
         const delBtn = document.createElement("button");
         delBtn.type = "button";
         delBtn.className = "btn btn-danger";
         delBtn.textContent = "Delete";
-        delBtn.addEventListener("click", () => api(`/api/presets/${encodeURIComponent(p.slug)}`, null, "DELETE"));
-        actions.append(favBtn, playBtn, delBtn);
+        delBtn.addEventListener("click", () =>
+          api(`/api/presets/${encodeURIComponent(p.slug)}`, null, "DELETE").then(() => {
+            if (p.slug === editingPresetSlug) exitPresetEditMode();
+          })
+        );
+        actions.append(favBtn, playBtn, editBtn, delBtn);
         row.append(main, actions);
         prList.appendChild(row);
       }
     }
 
-    // Homepage Favorites Sliding Gallery
+    // Full-Width Favorites Sliding Gallery (visible across all tabs)
     const favGallery = $("favorites-gallery");
     favGallery.replaceChildren();
     const favorites = presets.filter((p) => p.favorite);
     $("fav-nav").hidden = !favorites.length;
     if (!favorites.length) {
+      const emptyWrap = document.createElement("div");
+      emptyWrap.className = "favorites-empty";
       const empty = document.createElement("div");
       empty.className = "empty-state";
       empty.textContent = "Star presets in Media & Presets to pin shows, apps, and playlists here.";
@@ -1449,7 +1512,8 @@
       goBtn.className = "btn btn-secondary";
       goBtn.textContent = "Open Media & Presets";
       goBtn.addEventListener("click", () => selectTab("media", true));
-      favGallery.append(empty, goBtn);
+      emptyWrap.append(empty, goBtn);
+      favGallery.appendChild(emptyWrap);
     } else {
       for (const p of favorites) {
         const card = document.createElement("button");
@@ -1466,7 +1530,6 @@
           img.className = "fav-art";
           img.src = p.thumbnail;
           img.alt = "";
-          img.loading = "lazy";
           img.decoding = "async";
           img.referrerPolicy = "no-referrer";
           img.addEventListener("error", () => img.replaceWith(placeholder));
@@ -1474,6 +1537,10 @@
         } else {
           card.appendChild(placeholder);
         }
+
+        const scrim = document.createElement("div");
+        scrim.className = "fav-scrim";
+        scrim.setAttribute("aria-hidden", "true");
 
         const body = document.createElement("div");
         body.className = "fav-body";
@@ -1484,7 +1551,7 @@
         sub.className = "fav-sub";
         sub.textContent = p.author || p.title || formatSourceKind(p.action, p.kind);
         body.append(title, sub);
-        card.appendChild(body);
+        card.append(scrim, body);
 
         card.addEventListener("click", async () => {
           card.disabled = true;

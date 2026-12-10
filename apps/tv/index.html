@@ -209,21 +209,6 @@
             </div>
           </div>
         </div>
-
-        <div class="favorites-section">
-          <div class="row-wrap row-between">
-            <h2 class="block-heading"><span class="ord">03</span>Favorites</h2>
-            <div class="row-wrap" id="fav-nav" hidden>
-              <button type="button" id="fav-prev" class="btn-icon" aria-label="Scroll favorites left" title="Scroll left">
-                <svg class="icon" aria-hidden="true" focusable="false"><use href="#lucide-chevron-left"></use></svg>
-              </button>
-              <button type="button" id="fav-next" class="btn-icon" aria-label="Scroll favorites right" title="Scroll right">
-                <svg class="icon" aria-hidden="true" focusable="false"><use href="#lucide-chevron-right"></use></svg>
-              </button>
-            </div>
-          </div>
-          <div id="favorites-gallery" class="favorites-track" aria-label="Favorite presets and shows"></div>
-        </div>
       </section>
 
       <!-- 02 MEDIA & PRESETS -->
@@ -275,11 +260,11 @@
             <div id="presets-list" class="record-list"></div>
 
             <form id="form-preset" class="form-stack" novalidate>
-              <h3 class="block-heading sub-heading">Add Preset</h3>
+              <h3 class="block-heading sub-heading" id="pr-form-title">Add Preset</h3>
               <div class="form-row">
                 <div class="form-group">
-                  <label class="form-label" for="pr-name">Name <span class="required-star" aria-hidden="true">*</span></label>
-                  <input id="pr-name" class="input-field" type="text" required maxlength="80" placeholder="Morning Jazz" />
+                  <label class="form-label" for="pr-name">Name</label>
+                  <input id="pr-name" class="input-field" type="text" maxlength="80" placeholder="Optional (auto-fills from media)" />
                   <span class="input-error" id="pr-name-err" role="alert" hidden></span>
                 </div>
                 <div class="form-group">
@@ -325,7 +310,10 @@
                     <span>Pin to homepage</span>
                   </label>
                 </div>
-                <button type="submit" class="btn btn-primary">Save Preset</button>
+                <div class="row-wrap">
+                  <button type="button" id="btn-preset-cancel" class="btn btn-secondary" hidden>Cancel</button>
+                  <button type="submit" id="btn-preset-submit" class="btn btn-primary">Save Preset</button>
+                </div>
               </div>
             </form>
           </div>
@@ -556,6 +544,21 @@
     </div>
   </div>
 </main>
+
+<section class="favorites-shelf" id="favorites-shelf" aria-label="Favorites">
+  <div class="favorites-shelf-header">
+    <h2 class="favorites-shelf-title">Favorites</h2>
+    <div class="row-wrap" id="fav-nav" hidden>
+      <button type="button" id="fav-prev" class="btn-icon" aria-label="Scroll favorites left" title="Scroll left">
+        <svg class="icon" aria-hidden="true" focusable="false"><use href="#lucide-chevron-left"></use></svg>
+      </button>
+      <button type="button" id="fav-next" class="btn-icon" aria-label="Scroll favorites right" title="Scroll right">
+        <svg class="icon" aria-hidden="true" focusable="false"><use href="#lucide-chevron-right"></use></svg>
+      </button>
+    </div>
+  </div>
+  <div id="favorites-gallery" class="favorites-track" aria-label="Favorite presets and shows"></div>
+</section>
 
 <!-- Native Modal: Toast History -->
 <dialog id="toast-history-dialog" class="modal-dialog" aria-labelledby="toast-history-title">
