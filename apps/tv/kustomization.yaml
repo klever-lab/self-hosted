@@ -4,4 +4,4 @@ namespace: tv
 resources: [stack.yaml, ../../components/edge]
 configMapGenerator:
   - name: tv-app
-    files: [server.py, index.html, app.css, app.js, LUCIDE-LICENSE.txt]
+    files: [server.py, index.html, app.css, app.js, favicon.svg, LUCIDE-LICENSE.txt]

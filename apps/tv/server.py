@@ -38,6 +38,7 @@ ALARMS_FILE = DATA_DIR / "alarms.json"
 TIMERS_FILE = DATA_DIR / "timers.json"
 PRESETS_FILE = DATA_DIR / "presets.json"
 EVENTS_FILE = DATA_DIR / "events.json"
+META_CACHE_FILE = DATA_DIR / "meta_cache.json"
 
 MAX_BODY_BYTES = 32_768
 MAX_FEED_BYTES = 512_000
@@ -46,6 +47,7 @@ MAX_TEXT_LEN = 200
 MAX_ALARMS = 50
 MAX_TIMERS = 25
 MAX_PRESETS = 50
+MAX_SOURCES_PER_ALARM = 12
 
 CSP_HEADER = (
     "default-src 'none'; "
@@ -54,17 +56,21 @@ CSP_HEADER = (
     "style-src-attr 'unsafe-inline'; "
     "font-src https://fonts.gstatic.com; "
     "connect-src 'self'; "
-    "img-src 'self'; "
+    "img-src 'self' https://*.scdn.co https://*.spotifycdn.com https://*.ytimg.com; "
     "base-uri 'none'; "
     "form-action 'self'; "
     "frame-ancestors 'none'"
 )
+
+ALLOWED_THUMB_SUFFIXES = (".scdn.co", ".spotifycdn.com", ".ytimg.com")
 
 STATIC_FILES = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/index.html": ("index.html", "text/html; charset=utf-8"),
     "/app.css": ("app.css", "text/css; charset=utf-8"),
     "/app.js": ("app.js", "application/javascript; charset=utf-8"),
+    "/favicon.svg": ("favicon.svg", "image/svg+xml; charset=utf-8"),
+    "/favicon.ico": ("favicon.svg", "image/svg+xml; charset=utf-8"),
 }
 
 DEFAULT_PRESETS = {
@@ -73,6 +79,7 @@ DEFAULT_PRESETS = {
         "slug": "morning-spotify",
         "action": "spotify",
         "target": "spotify:playlist:032dDV9gW2AntcpPfOAoaS",
+        "shuffle": False,
         "volume": None,
     }
 }
@@ -113,11 +120,13 @@ DAY_MAP = {
 
 VALID_ALARM_ACTIONS = ("spotify", "youtube", "app", "on", "off")
 VALID_PRESET_ACTIONS = ("spotify", "youtube", "app")
+VALID_SOURCE_MODES = ("shuffle", "sequence")
 
 STATE_LOCK = threading.RLock()
 ECP_LOCK = threading.Lock()
 CACHED_APPS: list[dict] = []
 CACHED_APPS_AT: float = 0.0
+FAILED_META_CACHE: dict[str, float] = {}
 
 
 def now_local() -> dt.datetime:
@@ -332,14 +341,48 @@ def parse_spotify_target(raw: str) -> str:
     raise ValueError(f"Enter a valid Spotify URL or URI (got {raw!r})")
 
 
-def fetch_youtube_playlist_video(playlist_id: str, shuffle: bool = True) -> str:
+def pick_non_repeating(items: list[str], *, shuffle: bool, last_item: str = "") -> str:
+    if not shuffle or len(items) == 1:
+        return items[0]
+    pool = [x for x in items if x != last_item] or items
+    return random.choice(pool)
+
+
+def fetch_spotify_playlist_track(playlist_id: str, *, last_uri: str = "") -> tuple[str, str]:
+    """Fetch public Spotify playlist embed tracklist (zero OAuth) and pick a random track."""
+    if not re.fullmatch(r"[A-Za-z0-9]{10,40}", playlist_id):
+        raise ValueError(f"Invalid Spotify playlist ID: {playlist_id!r}")
+    url = f"https://open.spotify.com/embed/playlist/{urllib.parse.quote(playlist_id, safe='')}"
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=8) as resp:
+        if urllib.parse.urlsplit(resp.geturl()).hostname != "open.spotify.com":
+            raise ValueError("Unexpected redirect while loading Spotify playlist")
+        html = resp.read(MAX_FEED_BYTES).decode("utf-8", errors="replace")
+    m = re.search(r'<script id="__NEXT_DATA__" type="application/json">(.*?)</script>', html, re.S)
+    if not m:
+        raise ValueError("Spotify playlist tracklist unavailable")
+    data = json.loads(m.group(1))
+    entity = data.get("props", {}).get("pageProps", {}).get("state", {}).get("data", {}).get("entity", {})
+    tracks = [
+        (t.get("uri", ""), t.get("title", ""))
+        for t in entity.get("trackList", [])
+        if isinstance(t, dict) and re.fullmatch(r"spotify:track:[A-Za-z0-9]{10,40}", t.get("uri", ""))
+    ]
+    if not tracks:
+        raise ValueError("No public tracks found in Spotify playlist")
+    uris = [u for u, _ in tracks]
+    chosen_uri = pick_non_repeating(uris, shuffle=True, last_item=last_uri)
+    title = next((title for u, title in tracks if u == chosen_uri), "")
+    return chosen_uri, title
+
+
+def fetch_youtube_playlist_video(playlist_id: str, *, shuffle: bool = True, last_vid: str = "") -> str:
     if not re.fullmatch(r"[A-Za-z0-9_-]{10,64}", playlist_id):
         raise ValueError(f"Invalid YouTube playlist ID: {playlist_id!r}")
     feed_url = f"https://www.youtube.com/feeds/videos.xml?playlist_id={urllib.parse.quote(playlist_id, safe='')}"
     req = urllib.request.Request(feed_url, headers={"User-Agent": "self-hosted-tv/1.0"})
     with urllib.request.urlopen(req, timeout=8) as resp:
-        final_host = urllib.parse.urlsplit(resp.geturl()).hostname
-        if final_host != "www.youtube.com":
+        if urllib.parse.urlsplit(resp.geturl()).hostname != "www.youtube.com":
             raise ValueError("Unexpected redirect while loading YouTube playlist feed")
         xml_data = resp.read(MAX_FEED_BYTES)
     root = ET.fromstring(xml_data)
@@ -351,10 +394,10 @@ def fetch_youtube_playlist_video(playlist_id: str, shuffle: bool = True) -> str:
     ]
     if not vids:
         raise ValueError(f"No public videos found in YouTube playlist {playlist_id}")
-    return random.choice(vids) if shuffle else vids[0]
+    return pick_non_repeating(vids, shuffle=shuffle, last_item=last_vid)
 
 
-def parse_youtube_target(raw: str, shuffle: bool = True) -> str:
+def parse_youtube_target(raw: str, *, shuffle: bool = True, last_vid: str = "") -> str:
     s = raw.strip()
     if not s:
         return ""
@@ -363,6 +406,8 @@ def parse_youtube_target(raw: str, shuffle: bool = True) -> str:
     parsed = urllib.parse.urlparse(s)
     qs = urllib.parse.parse_qs(parsed.query)
     if "v" in qs and qs["v"] and re.fullmatch(r"[A-Za-z0-9_-]{11}", qs["v"][0]):
+        if shuffle and "list" in qs and qs["list"]:
+            return fetch_youtube_playlist_video(qs["list"][0], shuffle=True, last_vid=last_vid)
         return qs["v"][0]
     if parsed.netloc in ("youtu.be", "www.youtu.be"):
         vid = parsed.path.strip("/").split("/")[0]
@@ -372,10 +417,131 @@ def parse_youtube_target(raw: str, shuffle: bool = True) -> str:
     if m:
         return m.group(1)
     if "list" in qs and qs["list"]:
-        return fetch_youtube_playlist_video(qs["list"][0], shuffle=shuffle)
+        return fetch_youtube_playlist_video(qs["list"][0], shuffle=shuffle, last_vid=last_vid)
     if s.startswith(("PL", "OL", "RD", "UU")):
-        return fetch_youtube_playlist_video(s, shuffle=shuffle)
+        return fetch_youtube_playlist_video(s, shuffle=shuffle, last_vid=last_vid)
     raise ValueError(f"Enter a valid YouTube video or playlist URL (got {raw!r})")
+
+
+def parse_youtube_descriptor(raw: str) -> tuple[str, str]:
+    """Return ('video'|'playlist', id) without making network requests."""
+    s = raw.strip()
+    if not s:
+        return "", ""
+    if re.fullmatch(r"[A-Za-z0-9_-]{11}", s):
+        return "video", s
+    parsed = urllib.parse.urlparse(s)
+    qs = urllib.parse.parse_qs(parsed.query)
+    if "list" in qs and qs["list"] and re.fullmatch(r"[A-Za-z0-9_-]{10,64}", qs["list"][0]):
+        if parsed.path.rstrip("/").endswith("/playlist") or "v" not in qs:
+            return "playlist", qs["list"][0]
+    if "v" in qs and qs["v"] and re.fullmatch(r"[A-Za-z0-9_-]{11}", qs["v"][0]):
+        return "video", qs["v"][0]
+    if parsed.netloc in ("youtu.be", "www.youtu.be"):
+        vid = parsed.path.strip("/").split("/")[0]
+        if re.fullmatch(r"[A-Za-z0-9_-]{11}", vid):
+            return "video", vid
+    m = re.search(r"/(?:shorts|live|embed)/([A-Za-z0-9_-]{11})", parsed.path)
+    if m:
+        return "video", m.group(1)
+    if "list" in qs and qs["list"] and re.fullmatch(r"[A-Za-z0-9_-]{10,64}", qs["list"][0]):
+        return "playlist", qs["list"][0]
+    if s.startswith(("PL", "OL", "RD", "UU")) and re.fullmatch(r"[A-Za-z0-9_-]{10,64}", s):
+        return "playlist", s
+    raise ValueError(f"Enter a valid YouTube video or playlist URL (got {raw!r})")
+
+
+def sanitize_thumbnail_url(url: str) -> str:
+    if not url:
+        return ""
+    parsed = urllib.parse.urlsplit(url.strip())
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme != "https" or not host:
+        return ""
+    if any(host == suf or (suf.startswith(".") and host.endswith(suf)) for suf in ALLOWED_THUMB_SUFFIXES):
+        return url.strip()
+    return ""
+
+
+def resolve_media_preview(action: str, target: str) -> dict | None:
+    """Resolve title, author, kind, and cover/thumbnail via official Spotify/YouTube oEmbed."""
+    act = action.strip().lower()
+    tgt = target.strip()
+    if not tgt or act not in ("spotify", "youtube"):
+        return None
+
+    if act == "spotify":
+        uri = parse_spotify_target(tgt)
+        _, kind, item_id = uri.split(":", 2)
+        cache_key = uri
+        canonical = f"https://open.spotify.com/{kind}/{item_id}"
+        oembed_url = "https://open.spotify.com/oembed?url=" + urllib.parse.quote(canonical, safe="")
+        expected_host = "open.spotify.com"
+    else:
+        kind, item_id = parse_youtube_descriptor(tgt)
+        if not item_id:
+            return None
+        cache_key = f"youtube:{kind}:{item_id}"
+        canonical = f"https://www.youtube.com/playlist?list={item_id}" if kind == "playlist" else f"https://www.youtube.com/watch?v={item_id}"
+        oembed_url = "https://www.youtube.com/oembed?format=json&url=" + urllib.parse.quote(canonical, safe="")
+        expected_host = "www.youtube.com"
+
+    with STATE_LOCK:
+        cache = load_json(META_CACHE_FILE, {})
+        if cached := cache.get(cache_key):
+            return dict(cached)
+        failed_at = FAILED_META_CACHE.get(cache_key)
+        if failed_at and (time.monotonic() - failed_at) < 600:
+            return None
+
+    req = urllib.request.Request(oembed_url, headers={"User-Agent": "self-hosted-tv/1.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=6) as resp:
+            if urllib.parse.urlsplit(resp.geturl()).hostname != expected_host:
+                FAILED_META_CACHE[cache_key] = time.monotonic()
+                return None
+            payload = json.loads(resp.read(MAX_FEED_BYTES).decode("utf-8", errors="replace"))
+    except (OSError, ValueError, json.JSONDecodeError):
+        FAILED_META_CACHE[cache_key] = time.monotonic()
+        return None
+
+    meta = {
+        "title": str(payload.get("title") or "").strip()[:160],
+        "author": str(payload.get("author_name") or "").strip()[:100],
+        "thumbnail": sanitize_thumbnail_url(str(payload.get("thumbnail_url") or "")),
+        "kind": kind,
+        "provider": act,
+    }
+    if not meta["title"] and not meta["thumbnail"]:
+        return None
+    with STATE_LOCK:
+        cache = load_json(META_CACHE_FILE, {})
+        cache[cache_key] = meta
+        if len(cache) > 200:
+            for k in list(cache)[:-200]:
+                cache.pop(k, None)
+        save_json(META_CACHE_FILE, cache)
+    return meta
+
+
+def attach_meta(item: dict) -> dict:
+    """Attach cached (or lazily resolved) preview metadata to a source/preset dict."""
+    action = item.get("action", "")
+    target = item.get("target", "")
+    if action not in ("spotify", "youtube") or not target:
+        return item
+    if item.get("title") and item.get("thumbnail"):
+        return item
+    try:
+        meta = resolve_media_preview(action, target)
+    except ValueError:
+        meta = None
+    if meta:
+        item["title"] = meta["title"]
+        item["author"] = meta["author"]
+        item["thumbnail"] = meta["thumbnail"]
+        item["kind"] = meta["kind"]
+    return item
 
 
 def resolve_app_id(query: str) -> tuple[str, str]:
@@ -397,22 +563,38 @@ def resolve_app_id(query: str) -> tuple[str, str]:
     raise ValueError(f"No installed Roku app matching {query!r}")
 
 
-def execute_action(action: str, target: str = "", volume: int | None = None, verify: bool = False) -> str:
+def execute_action(
+    action: str,
+    target: str = "",
+    volume: int | None = None,
+    verify: bool = False,
+    shuffle: bool = False,
+    last_item: str = "",
+) -> tuple[str, str]:
+    """Execute a TV action and return (message, picked_item_id)."""
     act = action.strip().lower()
     with ECP_LOCK:
         if act == "off":
             ecp_post("/keypress/PowerOff")
-            return "Sent PowerOff"
+            return "Sent PowerOff", ""
         if act == "on":
             ensure_power_on()
             if volume is not None:
                 set_volume_normalized(volume)
-            return "TV powered on" + (f" (volume {volume})" if volume is not None else "")
+            return "TV powered on" + (f" (volume {volume})" if volume is not None else ""), ""
         if act == "spotify":
             ensure_power_on()
             if volume is not None:
                 set_volume_normalized(volume)
             uri = parse_spotify_target(target) if target else ""
+            label = uri
+            if shuffle and uri.startswith("spotify:playlist:"):
+                playlist_id = uri.split(":")[2]
+                try:
+                    uri, title = fetch_spotify_playlist_track(playlist_id, last_uri=last_item)
+                    label = f"{title} ({uri})" if title else uri
+                except (OSError, ValueError, json.JSONDecodeError):
+                    label = f"{uri} (playlist fallback)"
             path = f"/launch/22297?contentId={urllib.parse.quote(uri, safe='')}&mediaType=music" if uri else "/launch/22297"
             ecp_post(path)
             if verify and uri:
@@ -421,29 +603,92 @@ def execute_action(action: str, target: str = "", volume: int | None = None, ver
                         time.sleep(1.0)
                         try:
                             if get_media_player().get("state") == "play":
-                                return f"Spotify playing {uri}"
+                                return f"Spotify playing {label}", uri
                         except (OSError, RuntimeError, ET.ParseError):
                             continue
                     if attempt == 0:
                         ecp_post(path)
-                return f"Launched Spotify ({uri}; playback state unconfirmed)"
-            return f"Launched Spotify ({uri})" if uri else "Launched Spotify"
+                return f"Launched Spotify ({label}; playback unconfirmed)", uri
+            return (f"Launched Spotify ({label})" if label else "Launched Spotify"), uri
         if act == "youtube":
             ensure_power_on()
             if volume is not None:
                 set_volume_normalized(volume)
-            vid = parse_youtube_target(target) if target else ""
+            vid = parse_youtube_target(target, shuffle=shuffle, last_vid=last_item) if target else ""
             path = f"/launch/837?contentId={urllib.parse.quote(vid, safe='')}" if vid else "/launch/837"
             ecp_post(path)
-            return f"Launched YouTube ({vid})" if vid else "Launched YouTube"
+            return (f"Launched YouTube ({vid})" if vid else "Launched YouTube"), vid
         if act == "app":
             ensure_power_on()
             if volume is not None:
                 set_volume_normalized(volume)
             app_id, app_name = resolve_app_id(target)
             ecp_post(f"/launch/{urllib.parse.quote(app_id, safe='.')}")
-            return f"Launched {app_name} ({app_id})"
+            return f"Launched {app_name} ({app_id})", app_id
         raise ValueError(f"Unknown action: {action}")
+
+
+def normalize_source(raw: dict) -> dict:
+    if not isinstance(raw, dict):
+        raise ValueError("Each source must be an object")
+    action = str(raw.get("action", "")).strip().lower()
+    if action not in VALID_ALARM_ACTIONS:
+        raise ValueError(f"Invalid source action: {action!r}")
+    target = str(raw.get("target", "")).strip()
+    if action == "spotify" and target:
+        target = parse_spotify_target(target)
+    elif action == "youtube" and target:
+        parse_youtube_descriptor(target)
+    elif action == "app" and not target:
+        raise ValueError("App source requires a target app ID or name")
+    shuffle = bool(raw.get("shuffle", False)) if action in ("spotify", "youtube") else False
+    return attach_meta({"action": action, "target": target, "shuffle": shuffle})
+
+
+def normalize_alarm_sources(body: dict) -> list[dict]:
+    if "sources" in body and body["sources"] is not None:
+        raw_list = body["sources"]
+        if not isinstance(raw_list, list) or not raw_list:
+            raise ValueError("Provide at least one alarm source")
+        if len(raw_list) > MAX_SOURCES_PER_ALARM:
+            raise ValueError(f"At most {MAX_SOURCES_PER_ALARM} sources per alarm")
+        return [normalize_source(item) for item in raw_list]
+    return [normalize_source({
+        "action": body.get("action", ""),
+        "target": body.get("target", ""),
+        "shuffle": body.get("shuffle", False),
+    })]
+
+
+def hydrate_alarm(alarm: dict) -> dict:
+    """Ensure legacy single-source alarms expose a normalized sources list."""
+    a = dict(alarm)
+    if not a.get("sources"):
+        a["sources"] = [{
+            "action": a.get("action", "on"),
+            "target": a.get("target", ""),
+            "shuffle": bool(a.get("shuffle", False)),
+        }]
+    a.setdefault("source_mode", "shuffle")
+    first = a["sources"][0]
+    a["action"] = first["action"]
+    a["target"] = first.get("target", "")
+    a["shuffle"] = bool(first.get("shuffle", False))
+    return a
+
+
+def pick_alarm_source(alarm: dict) -> tuple[int, dict]:
+    sources = hydrate_alarm(alarm)["sources"]
+    if len(sources) == 1:
+        return 0, sources[0]
+    last_idx = alarm.get("last_source_index")
+    mode = alarm.get("source_mode", "shuffle")
+    if mode == "sequence":
+        idx = 0 if not isinstance(last_idx, int) else (last_idx + 1) % len(sources)
+        return idx, sources[idx]
+    candidates = [i for i in range(len(sources)) if i != last_idx] or list(range(len(sources)))
+    idx = random.choice(candidates)
+    return idx, sources[idx]
 
 
 def parse_time_hhmm(raw: str) -> tuple[int, int]:
@@ -544,12 +789,25 @@ def list_alarms() -> list[dict]:
         alarms = load_json(ALARMS_FILE, {})
         now = now_local()
         out = []
+        changed = False
         for slug in sorted(alarms):
-            a = dict(alarms[slug])
+            a = hydrate_alarm(alarms[slug])
+            for src in a["sources"]:
+                had_meta = bool(src.get("title") and src.get("thumbnail"))
+                attach_meta(src)
+                if not had_meta and src.get("title"):
+                    changed = True
+            a["title"] = a["sources"][0].get("title", "")
+            a["thumbnail"] = a["sources"][0].get("thumbnail", "")
             nxt = next_alarm_datetime(a, now)
             a["next_trigger"] = nxt.strftime("%a %Y-%m-%d %H:%M %Z") if nxt else ""
             a["next_in_s"] = int((nxt - now).total_seconds()) if nxt else None
             out.append(a)
+        if changed:
+            for a in out:
+                if a["slug"] in alarms:
+                    alarms[a["slug"]]["sources"] = a["sources"]
+            save_json(ALARMS_FILE, alarms)
         return out
 
 
@@ -559,7 +817,7 @@ def list_timers() -> list[dict]:
         now = now_local()
         out = []
         for slug in sorted(timers):
-            t = dict(timers[slug])
+            t = attach_meta(dict(timers[slug]))
             fire_dt = dt.datetime.fromisoformat(t["fire_at"])
             t["remaining_s"] = max(0, int((fire_dt - now).total_seconds()))
             out.append(t)
@@ -569,16 +827,80 @@ def list_timers() -> list[dict]:
 def list_presets() -> list[dict]:
     with STATE_LOCK:
         presets = load_json(PRESETS_FILE, DEFAULT_PRESETS)
-        return [presets[k] for k in sorted(presets)]
+        out = []
+        changed = False
+        for k in sorted(presets):
+            p = dict(presets[k])
+            had_meta = bool(p.get("title") and p.get("thumbnail"))
+            attach_meta(p)
+            if not had_meta and p.get("title"):
+                presets[k] = p
+                changed = True
+            out.append(p)
+        if changed:
+            save_json(PRESETS_FILE, presets)
+        return out
 
 
-def run_background(source: str, action: str, target: str, volume: int | None, verify: bool = True) -> None:
+def fire_alarm_record(slug: str, source_label: str, *, verify: bool = True) -> str:
+    with STATE_LOCK:
+        alarms = load_json(ALARMS_FILE, {})
+        raw = alarms.get(slug)
+        if not raw:
+            raise ValueError(f"Alarm not found: {slug}")
+        idx, chosen = pick_alarm_source(raw)
+        last_items = dict(raw.get("last_items") or {})
+        last_item = str(last_items.get(str(idx), ""))
+        volume = raw.get("volume")
+        total_sources = len(hydrate_alarm(raw)["sources"])
+
+    msg, picked = execute_action(
+        chosen["action"],
+        chosen.get("target", ""),
+        volume=volume,
+        verify=verify,
+        shuffle=bool(chosen.get("shuffle", False)),
+        last_item=last_item,
+    )
+    prefix = f"[source {idx + 1}/{total_sources}] " if total_sources > 1 else ""
+    full_msg = prefix + msg
+
+    with STATE_LOCK:
+        alarms = load_json(ALARMS_FILE, {})
+        if slug in alarms:
+            alarms[slug]["last_source_index"] = idx
+            if picked:
+                items = dict(alarms[slug].get("last_items") or {})
+                items[str(idx)] = picked
+                alarms[slug]["last_items"] = items
+            save_json(ALARMS_FILE, alarms)
+
+    record_event(source_label, full_msg, ok=True)
+    return full_msg
+
+
+def run_background_alarm(slug: str, name: str) -> None:
     def _worker():
         try:
-            msg = execute_action(action, target, volume=volume, verify=verify)
-            record_event(source, msg, ok=True)
+            fire_alarm_record(slug, f"alarm:{name}", verify=True)
         except Exception as exc:
-            record_event(source, f"Failed: {exc}", ok=False)
+            record_event(f"alarm:{name}", f"Failed: {exc}", ok=False)
+    threading.Thread(target=_worker, daemon=True).start()
+
+
+def run_background_timer(timer: dict) -> None:
+    def _worker():
+        try:
+            msg, _ = execute_action(
+                timer["action"],
+                timer.get("target", ""),
+                volume=timer.get("volume"),
+                verify=True,
+                shuffle=bool(timer.get("shuffle", False)),
+            )
+            record_event(f"timer:{timer['name']}", msg, ok=True)
+        except Exception as exc:
+            record_event(f"timer:{timer['name']}", f"Failed: {exc}", ok=False)
     threading.Thread(target=_worker, daemon=True).start()
 
 
@@ -590,13 +912,13 @@ def scheduler_loop() -> None:
             weekday_name = WEEKDAYS[now.weekday()]
             hhmm = now.strftime("%H:%M")
 
-            due_alarms: list[dict] = []
+            due_alarms: list[tuple[str, str]] = []
             due_timers: list[dict] = []
 
             with STATE_LOCK:
                 alarms = load_json(ALARMS_FILE, {})
                 alarms_changed = False
-                for a in alarms.values():
+                for slug, a in alarms.items():
                     if not a.get("enabled", True) or a.get("last_fired_minute") == minute_key or a.get("time") != hhmm:
                         continue
                     norm_days, day_list = normalize_days(a["days"])
@@ -605,7 +927,7 @@ def scheduler_loop() -> None:
                         if norm_days == "once":
                             a["enabled"] = False
                         alarms_changed = True
-                        due_alarms.append(dict(a))
+                        due_alarms.append((slug, a["name"]))
                 if alarms_changed:
                     save_json(ALARMS_FILE, alarms)
 
@@ -619,10 +941,10 @@ def scheduler_loop() -> None:
                 if timers_changed:
                     save_json(TIMERS_FILE, timers)
 
-            for a in due_alarms:
-                run_background(f"alarm:{a['name']}", a["action"], a.get("target", ""), a.get("volume"), verify=True)
+            for slug, name in due_alarms:
+                run_background_alarm(slug, name)
             for t in due_timers:
-                run_background(f"timer:{t['name']}", t["action"], t.get("target", ""), t.get("volume"), verify=True)
+                run_background_timer(t)
         except Exception as exc:
             print(f"Scheduler error: {exc}", file=sys.stderr, flush=True)
         time.sleep(1.0)
@@ -686,9 +1008,6 @@ class TVHandler(BaseHTTPRequestHandler):
         path = parsed.path.rstrip("/") or "/"
         qs = urllib.parse.parse_qs(parsed.query)
         try:
-            if path == "/favicon.ico":
-                self._send_bytes(HTTPStatus.NO_CONTENT, "image/x-icon", b"", head_only=True)
-                return
             if path in STATIC_FILES:
                 filename, ctype = STATIC_FILES[path]
                 self._send_bytes(HTTPStatus.OK, ctype, (APP_DIR / filename).read_bytes(), head_only=head_only)
@@ -731,6 +1050,15 @@ class TVHandler(BaseHTTPRequestHandler):
             if path == "/api/presets":
                 self._send_json(HTTPStatus.OK, {"ok": True, "presets": list_presets()}, head_only=head_only)
                 return
+            if path == "/api/preview":
+                act = qs.get("action", [""])[0]
+                tgt = qs.get("target", [""])[0]
+                meta = resolve_media_preview(act, tgt)
+                if not meta:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Preview unavailable"}, head_only=head_only)
+                    return
+                self._send_json(HTTPStatus.OK, {"ok": True, "preview": meta}, head_only=head_only)
+                return
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Not found"}, head_only=head_only)
         except Exception as exc:
             self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)}, head_only=head_only)
@@ -745,7 +1073,7 @@ class TVHandler(BaseHTTPRequestHandler):
         act = str(body.get("action", "")).strip().lower()
         if act not in ("on", "off"):
             raise ValueError("action must be 'on' or 'off'")
-        msg = execute_action(act)
+        msg, _ = execute_action(act)
         record_event("remote", msg)
         return {"ok": True, "message": msg}
 
@@ -787,7 +1115,13 @@ class TVHandler(BaseHTTPRequestHandler):
         target = str(body.get("target", "")).strip()
         if action == "app" and not target:
             raise ValueError("Select an app or input to launch")
-        msg = execute_action(action, target, volume=parse_optional_volume(body.get("volume")), verify=bool(body.get("verify")))
+        msg, _ = execute_action(
+            action,
+            target,
+            volume=parse_optional_volume(body.get("volume")),
+            verify=bool(body.get("verify")),
+            shuffle=bool(body.get("shuffle", False)),
+        )
         record_event(action, msg)
         return {"ok": True, "message": msg}
 
@@ -797,23 +1131,27 @@ class TVHandler(BaseHTTPRequestHandler):
         hh, mm = parse_time_hhmm(str(body.get("time", "")))
         norm_time = f"{hh:02d}:{mm:02d}"
         norm_days, _ = normalize_days(str(body.get("days", "daily")))
-        action = str(body.get("action", "")).strip().lower()
-        if action not in VALID_ALARM_ACTIONS:
-            raise ValueError("Select a valid alarm action")
-        target = str(body.get("target", "")).strip()
-        if action == "spotify" and target:
-            target = parse_spotify_target(target)
+        sources = normalize_alarm_sources(body)
+        source_mode = str(body.get("source_mode", "shuffle")).strip().lower()
+        if source_mode not in VALID_SOURCE_MODES:
+            raise ValueError("source_mode must be 'shuffle' or 'sequence'")
         volume = parse_optional_volume(body.get("volume"))
+        first = sources[0]
         alarm = {
             "name": name,
             "slug": slug,
             "time": norm_time,
             "days": norm_days,
-            "action": action,
-            "target": target,
+            "action": first["action"],
+            "target": first["target"],
+            "shuffle": first["shuffle"],
+            "sources": sources,
+            "source_mode": source_mode,
             "volume": volume,
             "enabled": bool(body.get("enabled", True)),
             "last_fired_minute": "",
+            "last_source_index": None,
+            "last_items": {},
             "created_at": now_local().isoformat(timespec="seconds"),
         }
         with STATE_LOCK:
@@ -824,8 +1162,9 @@ class TVHandler(BaseHTTPRequestHandler):
             save_json(ALARMS_FILE, alarms)
         nxt = next_alarm_datetime(alarm)
         alarm["next_trigger"] = nxt.strftime("%a %Y-%m-%d %H:%M %Z") if nxt else ""
-        record_event("alarm", f"Saved '{name}' ({norm_days} @ {norm_time})")
-        return {"ok": True, "alarm": alarm, "message": f"Saved alarm '{name}' ({norm_days} @ {norm_time})"}
+        src_note = f", {len(sources)} sources ({source_mode})" if len(sources) > 1 else ""
+        record_event("alarm", f"Saved '{name}' ({norm_days} @ {norm_time}{src_note})")
+        return {"ok": True, "alarm": alarm, "message": f"Saved alarm '{name}' ({norm_days} @ {norm_time}{src_note})"}
 
     def _post_timer(self, body: dict) -> dict:
         name = clean_name(str(body.get("name", "")), default="timer")
@@ -837,17 +1176,20 @@ class TVHandler(BaseHTTPRequestHandler):
         target = str(body.get("target", "")).strip()
         if action == "spotify" and target:
             target = parse_spotify_target(target)
+        elif action == "youtube" and target:
+            parse_youtube_descriptor(target)
         volume = parse_optional_volume(body.get("volume"))
         fire_dt = now_local() + dt.timedelta(seconds=secs)
-        timer = {
+        timer = attach_meta({
             "name": name,
             "slug": slug,
             "fire_at": fire_dt.isoformat(timespec="seconds"),
             "action": action,
             "target": target,
+            "shuffle": bool(body.get("shuffle", False)) if action in ("spotify", "youtube") else False,
             "volume": volume,
             "created_at": now_local().isoformat(timespec="seconds"),
-        }
+        })
         with STATE_LOCK:
             timers = load_json(TIMERS_FILE, {})
             if slug not in timers and len(timers) >= MAX_TIMERS:
@@ -868,13 +1210,16 @@ class TVHandler(BaseHTTPRequestHandler):
             raise ValueError("Enter a URL, URI, or app ID")
         if action == "spotify":
             target = parse_spotify_target(target)
-        preset = {
+        elif action == "youtube":
+            parse_youtube_descriptor(target)
+        preset = attach_meta({
             "name": name,
             "slug": slug,
             "action": action,
             "target": target,
+            "shuffle": bool(body.get("shuffle", False)) if action in ("spotify", "youtube") else False,
             "volume": parse_optional_volume(body.get("volume")),
-        }
+        })
         with STATE_LOCK:
             presets = load_json(PRESETS_FILE, DEFAULT_PRESETS)
             if slug not in presets and len(presets) >= MAX_PRESETS:
@@ -905,12 +1250,7 @@ class TVHandler(BaseHTTPRequestHandler):
 
             if m_test := re.fullmatch(r"/api/alarms/([^/]+)/test", path):
                 slug = slugify(urllib.parse.unquote(m_test.group(1)))
-                with STATE_LOCK:
-                    a = load_json(ALARMS_FILE, {}).get(slug)
-                if not a:
-                    raise ValueError(f"Alarm not found: {slug}")
-                msg = execute_action(a["action"], a.get("target", ""), volume=a.get("volume"), verify=True)
-                record_event(f"test:{a['name']}", msg)
+                msg = fire_alarm_record(slug, f"test:{slug}", verify=True)
                 self._send_json(HTTPStatus.OK, {"ok": True, "message": msg})
                 return
 
@@ -920,7 +1260,10 @@ class TVHandler(BaseHTTPRequestHandler):
                     p = load_json(PRESETS_FILE, DEFAULT_PRESETS).get(slug)
                 if not p:
                     raise ValueError(f"Preset not found: {slug}")
-                msg = execute_action(p["action"], p["target"], volume=p.get("volume"), verify=False)
+                msg, _ = execute_action(
+                    p["action"], p["target"], volume=p.get("volume"),
+                    verify=False, shuffle=bool(p.get("shuffle", False)),
+                )
                 record_event(f"preset:{p['name']}", msg)
                 self._send_json(HTTPStatus.OK, {"ok": True, "message": msg})
                 return
@@ -944,7 +1287,7 @@ class TVHandler(BaseHTTPRequestHandler):
                 alarms = load_json(ALARMS_FILE, {})
                 if old_slug not in alarms:
                     raise ValueError(f"Alarm not found: {old_slug}")
-                a = alarms[old_slug]
+                a = hydrate_alarm(alarms[old_slug])
                 if "enabled" in body:
                     a["enabled"] = bool(body["enabled"])
                 if "time" in body:
@@ -953,16 +1296,38 @@ class TVHandler(BaseHTTPRequestHandler):
                     a["last_fired_minute"] = ""
                 if "days" in body:
                     a["days"], _ = normalize_days(str(body["days"]))
-                if "action" in body:
-                    act = str(body["action"]).strip().lower()
-                    if act not in VALID_ALARM_ACTIONS:
-                        raise ValueError("Invalid action")
-                    a["action"] = act
-                if "target" in body:
-                    tgt = str(body["target"]).strip()
-                    if a["action"] == "spotify" and tgt:
-                        tgt = parse_spotify_target(tgt)
-                    a["target"] = tgt
+                if "source_mode" in body:
+                    mode = str(body["source_mode"]).strip().lower()
+                    if mode not in VALID_SOURCE_MODES:
+                        raise ValueError("source_mode must be 'shuffle' or 'sequence'")
+                    a["source_mode"] = mode
+                if "sources" in body:
+                    a["sources"] = normalize_alarm_sources(body)
+                    a["action"] = a["sources"][0]["action"]
+                    a["target"] = a["sources"][0]["target"]
+                    a["shuffle"] = a["sources"][0]["shuffle"]
+                else:
+                    if "action" in body:
+                        act = str(body["action"]).strip().lower()
+                        if act not in VALID_ALARM_ACTIONS:
+                            raise ValueError("Invalid action")
+                        a["action"] = act
+                        a["sources"][0]["action"] = act
+                    if "target" in body:
+                        tgt = str(body["target"]).strip()
+                        if a["action"] == "spotify" and tgt:
+                            tgt = parse_spotify_target(tgt)
+                        elif a["action"] == "youtube" and tgt:
+                            parse_youtube_descriptor(tgt)
+                        a["target"] = tgt
+                        a["sources"][0]["target"] = tgt
+                        for k in ("title", "author", "thumbnail", "kind"):
+                            a["sources"][0].pop(k, None)
+                        attach_meta(a["sources"][0])
+                    if "shuffle" in body:
+                        sh = bool(body["shuffle"]) if a["action"] in ("spotify", "youtube") else False
+                        a["shuffle"] = sh
+                        a["sources"][0]["shuffle"] = sh
                 if "volume" in body:
                     a["volume"] = parse_optional_volume(body["volume"])
                 if "name" in body and str(body["name"]).strip():
@@ -974,7 +1339,11 @@ class TVHandler(BaseHTTPRequestHandler):
                         alarms.pop(old_slug)
                         a["slug"] = new_slug
                         alarms[new_slug] = a
+                    else:
+                        alarms[old_slug] = a
                     a["name"] = new_name
+                else:
+                    alarms[old_slug] = a
                 save_json(ALARMS_FILE, alarms)
             self._send_json(HTTPStatus.OK, {"ok": True, "alarm": a, "message": f"Updated alarm '{a['name']}'"})
         except PermissionError as exc:
@@ -1013,8 +1382,10 @@ def main() -> None:
     ensure_data_dir()
     threading.Thread(target=scheduler_loop, daemon=True).start()
     server = ThreadingHTTPServer((LISTEN_HOST, LISTEN_PORT), TVHandler)
+
     def handle_term(_signum, _frame):
         threading.Thread(target=server.shutdown, daemon=True).start()
+
     signal.signal(signal.SIGTERM, handle_term)
     signal.signal(signal.SIGINT, handle_term)
     print(f"TV server listening on {LISTEN_HOST}:{LISTEN_PORT} -> proxy {PROXY_HOST}:{PROXY_PORT}", flush=True)

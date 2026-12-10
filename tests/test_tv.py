@@ -45,8 +45,154 @@ class TVServerUnitTests(unittest.TestCase):
         self.assertEqual(tv_server.parse_youtube_target('https://www.youtube.com/watch?v=dQw4w9WgXcQ'), 'dQw4w9WgXcQ')
         self.assertEqual(tv_server.parse_youtube_target('https://youtu.be/dQw4w9WgXcQ?t=42'), 'dQw4w9WgXcQ')
         self.assertEqual(tv_server.parse_youtube_target('dQw4w9WgXcQ'), 'dQw4w9WgXcQ')
+        self.assertEqual(tv_server.parse_youtube_descriptor('https://www.youtube.com/watch?v=dQw4w9WgXcQ'), ('video', 'dQw4w9WgXcQ'))
+        self.assertEqual(
+            tv_server.parse_youtube_descriptor('https://www.youtube.com/playlist?list=PLFgquLnL59alCl_2TQvOiD5Vgm1hCaGSI'),
+            ('playlist', 'PLFgquLnL59alCl_2TQvOiD5Vgm1hCaGSI'),
+        )
         with self.assertRaises(ValueError):
             tv_server.fetch_youtube_playlist_video('PL123&evil=1')
+        with self.assertRaises(ValueError):
+            tv_server.parse_youtube_descriptor('https://example.com/not-youtube')
+
+    def test_sanitize_thumbnail_url(self):
+        self.assertEqual(
+            tv_server.sanitize_thumbnail_url('https://image-cdn-ak.spotifycdn.com/image/abc'),
+            'https://image-cdn-ak.spotifycdn.com/image/abc',
+        )
+        self.assertEqual(
+            tv_server.sanitize_thumbnail_url('https://i.scdn.co/image/abc'),
+            'https://i.scdn.co/image/abc',
+        )
+        self.assertEqual(
+            tv_server.sanitize_thumbnail_url('https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg'),
+            'https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg',
+        )
+        self.assertEqual(tv_server.sanitize_thumbnail_url('http://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg'), '')
+        self.assertEqual(tv_server.sanitize_thumbnail_url('https://evilscdn.co/a.png'), '')
+        self.assertEqual(tv_server.sanitize_thumbnail_url('https://evil.example/a.png'), '')
+
+    def test_fetch_spotify_playlist_track_and_non_repeating_pick(self):
+        embed_payload = {
+            'props': {
+                'pageProps': {
+                    'state': {
+                        'data': {
+                            'entity': {
+                                'trackList': [
+                                    {'uri': 'spotify:track:1111111111111111111111', 'title': 'Track One'},
+                                    {'uri': 'spotify:track:2222222222222222222222', 'title': 'Track Two'},
+                                ]
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        fake_html = (
+            '<html><script id="__NEXT_DATA__" type="application/json">'
+            + json.dumps(embed_payload)
+            + '</script></html>'
+        ).encode('utf-8')
+
+        class FakeResp:
+            def geturl(self):
+                return 'https://open.spotify.com/embed/playlist/032dDV9gW2AntcpPfOAoaS'
+            def read(self, _n=-1):
+                return fake_html
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+
+        with patch.object(tv_server.urllib.request, 'urlopen', return_value=FakeResp()):
+            uri, title = tv_server.fetch_spotify_playlist_track(
+                '032dDV9gW2AntcpPfOAoaS', last_uri='spotify:track:1111111111111111111111',
+            )
+        self.assertEqual(uri, 'spotify:track:2222222222222222222222')
+        self.assertEqual(title, 'Track Two')
+
+    def test_pick_alarm_source_shuffle_and_sequence(self):
+        alarm = {
+            'source_mode': 'shuffle',
+            'last_source_index': 0,
+            'sources': [
+                {'action': 'spotify', 'target': 'spotify:playlist:1111111111111111111111', 'shuffle': True},
+                {'action': 'youtube', 'target': 'dQw4w9WgXcQ', 'shuffle': False},
+            ],
+        }
+        idx, src = tv_server.pick_alarm_source(alarm)
+        self.assertEqual(idx, 1)
+        self.assertEqual(src['action'], 'youtube')
+
+        seq_alarm = {
+            'source_mode': 'sequence',
+            'last_source_index': 1,
+            'sources': [
+                {'action': 'on', 'target': '', 'shuffle': False},
+                {'action': 'app', 'target': 'hdmi1', 'shuffle': False},
+                {'action': 'off', 'target': '', 'shuffle': False},
+            ],
+        }
+        idx2, src2 = tv_server.pick_alarm_source(seq_alarm)
+        self.assertEqual(idx2, 2)
+        self.assertEqual(src2['action'], 'off')
+
+    def test_cli_parse_source_spec(self):
+        self.assertEqual(
+            tv_cli.parse_source_spec('spotify:https://open.spotify.com/playlist/032dDV9gW2AntcpPfOAoaS:shuffle'),
+            {'action': 'spotify', 'target': 'https://open.spotify.com/playlist/032dDV9gW2AntcpPfOAoaS', 'shuffle': True},
+        )
+        self.assertEqual(
+            tv_cli.parse_source_spec('spotify:playlist:032dDV9gW2AntcpPfOAoaS', default_shuffle=True),
+            {'action': 'spotify', 'target': 'spotify:playlist:032dDV9gW2AntcpPfOAoaS', 'shuffle': True},
+        )
+        self.assertEqual(
+            tv_cli.parse_source_spec('youtube:https://www.youtube.com/playlist?list=PL1234567890:noshuffle', default_shuffle=True),
+            {'action': 'youtube', 'target': 'https://www.youtube.com/playlist?list=PL1234567890', 'shuffle': False},
+        )
+        self.assertEqual(
+            tv_cli.parse_source_spec('app:hdmi1', default_shuffle=True),
+            {'action': 'app', 'target': 'hdmi1', 'shuffle': False},
+        )
+        self.assertEqual(tv_cli.parse_source_spec('on'), {'action': 'on', 'target': '', 'shuffle': False})
+
+    def test_resolve_media_preview_caches_oembed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp)
+            oembed_json = json.dumps({
+                'title': 'Rick Astley - Never Gonna Give You Up',
+                'author_name': 'Rick Astley',
+                'thumbnail_url': 'https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg',
+            }).encode('utf-8')
+            calls = []
+
+            class FakeResp:
+                def geturl(self):
+                    return 'https://www.youtube.com/oembed?format=json'
+                def read(self, _n=-1):
+                    return oembed_json
+                def __enter__(self):
+                    return self
+                def __exit__(self, *a):
+                    return False
+
+            def fake_urlopen(req, timeout=6):
+                calls.append(req.full_url)
+                return FakeResp()
+
+            with (
+                patch.object(tv_server, 'DATA_DIR', data),
+                patch.object(tv_server, 'META_CACHE_FILE', data / 'meta_cache.json'),
+                patch.object(tv_server, 'FAILED_META_CACHE', {}),
+                patch.object(tv_server.urllib.request, 'urlopen', side_effect=fake_urlopen),
+            ):
+                m1 = tv_server.resolve_media_preview('youtube', 'https://youtu.be/dQw4w9WgXcQ')
+                m2 = tv_server.resolve_media_preview('youtube', 'dQw4w9WgXcQ')
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(m1['title'], 'Rick Astley - Never Gonna Give You Up')
+            self.assertEqual(m1['author'], 'Rick Astley')
+            self.assertEqual(m2['thumbnail'], 'https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg')
 
     def test_time_duration_and_volume_bounds(self):
         self.assertEqual(tv_server.parse_time_hhmm('07:30'), (7, 30))
@@ -89,13 +235,35 @@ class TVServerHTTPAndCLITests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         data = Path(self.tmp.name)
+
+        def fake_preview(action: str, target: str):
+            if action == 'spotify':
+                return {
+                    'title': 'Rap, Modern + 3',
+                    'author': '',
+                    'thumbnail': 'https://image-cdn-ak.spotifycdn.com/image/ab67706c0000da84af4d79211c4cc6c461ed949d',
+                    'kind': 'playlist',
+                    'provider': 'spotify',
+                }
+            if action == 'youtube':
+                return {
+                    'title': 'Morning Lo-Fi Mix',
+                    'author': 'Lofi Girl',
+                    'thumbnail': 'https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg',
+                    'kind': 'video',
+                    'provider': 'youtube',
+                }
+            return None
+
         patches = [
             patch.object(tv_server, 'DATA_DIR', data),
             patch.object(tv_server, 'ALARMS_FILE', data / 'alarms.json'),
             patch.object(tv_server, 'TIMERS_FILE', data / 'timers.json'),
             patch.object(tv_server, 'PRESETS_FILE', data / 'presets.json'),
             patch.object(tv_server, 'EVENTS_FILE', data / 'events.json'),
+            patch.object(tv_server, 'META_CACHE_FILE', data / 'meta_cache.json'),
             patch.object(tv_server, 'APP_DIR', ROOT / 'apps/tv'),
+            patch.object(tv_server, 'resolve_media_preview', side_effect=fake_preview),
             patch.object(tv_server, 'get_tv_status', return_value={
                 'reachable': True, 'name': 'Test TV', 'power_mode': 'PowerOn',
                 'active_app': {'id': '22297', 'name': 'Spotify Music'},
@@ -128,7 +296,13 @@ class TVServerHTTPAndCLITests(unittest.TestCase):
             conn.close()
 
     def test_static_assets_and_security_headers(self):
-        for path, ctype in (('/', 'text/html'), ('/app.css', 'text/css'), ('/app.js', 'application/javascript')):
+        for path, ctype in (
+            ('/', 'text/html'),
+            ('/app.css', 'text/css'),
+            ('/app.js', 'application/javascript'),
+            ('/favicon.svg', 'image/svg+xml'),
+            ('/favicon.ico', 'image/svg+xml'),
+        ):
             status, headers, body = self.raw_request('GET', path)
             self.assertEqual(status, 200)
             self.assertIn(ctype, headers['Content-Type'])
@@ -139,6 +313,17 @@ class TVServerHTTPAndCLITests(unittest.TestCase):
         head_status, _, head_body = self.raw_request('HEAD', '/api/health')
         self.assertEqual(head_status, 200)
         self.assertEqual(head_body, b'')
+
+    def test_preview_endpoint_returns_resolved_metadata(self):
+        status, _, body = self.raw_request(
+            'GET',
+            '/api/preview?action=spotify&target=https://open.spotify.com/playlist/032dDV9gW2AntcpPfOAoaS',
+        )
+        self.assertEqual(status, 200)
+        payload = json.loads(body.decode('utf-8'))
+        self.assertTrue(payload['ok'])
+        self.assertEqual(payload['preview']['title'], 'Rap, Modern + 3')
+        self.assertIn('spotifycdn.com', payload['preview']['thumbnail'])
 
     def test_csrf_protections_block_cross_site_and_non_json(self):
         status, _, _ = self.raw_request(
@@ -177,15 +362,24 @@ class TVServerHTTPAndCLITests(unittest.TestCase):
         self.assertEqual(rc, 0)
 
         rc, out = run(['alarm', 'add', 'Morning', '--time', '07:30', '--days', 'weekdays',
-                       '--spotify', 'https://open.spotify.com/playlist/032dDV9gW2AntcpPfOAoaS', '--volume', '14'])
+                       '--source', 'spotify:https://open.spotify.com/playlist/032dDV9gW2AntcpPfOAoaS:shuffle',
+                       '--source', 'youtube:https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+                       '--source-mode', 'shuffle', '--volume', '14'])
         self.assertEqual(rc, 0)
-        self.assertIn('Morning', out)
+        self.assertIn('2 sources', out)
 
         rc, out = run(['alarm', 'rename', 'Morning', 'Weekday Wake'])
         self.assertEqual(rc, 0)
         rc, out = run(['alarm', 'list'])
         self.assertEqual(rc, 0)
         self.assertIn('Weekday Wake', out)
+        self.assertIn('Rap, Modern + 3', out)
+        self.assertIn('Morning Lo-Fi Mix', out)
+        self.assertIn('[shuffle]', out)
+
+        rc, out = run(['preset', 'list'])
+        self.assertEqual(rc, 0)
+        self.assertIn('Rap, Modern + 3', out)
 
         rc, _ = run(['alarm', 'rm', 'Weekday Wake'])
         self.assertEqual(rc, 0)

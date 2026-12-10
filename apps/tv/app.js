@@ -245,7 +245,7 @@
 
   [["tv-text", "tv-text-err"], ["sp-url", "sp-url-err"], ["yt-url", "yt-url-err"],
    ["pr-name", "pr-name-err"], ["pr-target", "pr-target-err"],
-   ["al-name", "al-name-err"], ["al-time", "al-time-err"], ["al-target", "al-target-err"],
+   ["al-name", "al-name-err"], ["al-time", "al-time-err"],
    ["tm-name", "tm-name-err"], ["tm-dur", "tm-dur-err"], ["rename-input", "rename-input-err"]
   ].forEach(([i, e]) => {
     $(i)?.addEventListener("input", () => setFieldError(i, e, ""));
@@ -357,9 +357,14 @@
       const item = e.target.closest(".dropdown-item");
       if (item) { e.preventDefault(); commit(item); }
     });
-    document.addEventListener("mousedown", (e) => {
+    const onDocMouseDown = (e) => {
+      if (!container.isConnected) {
+        document.removeEventListener("mousedown", onDocMouseDown);
+        return;
+      }
       if (!container.contains(e.target) && menu.classList.contains("open")) restore();
-    });
+    };
+    document.addEventListener("mousedown", onDocMouseDown);
   }
 
   document.querySelectorAll("[data-combobox]").forEach(initCombobox);
@@ -367,6 +372,348 @@
   $("al-days").addEventListener("change", () => {
     $("al-days-custom-wrap").hidden = $("al-days").value !== "custom";
   });
+
+  /* ---- Media Previews (Spotify & YouTube oEmbed) ---- */
+  const previewCache = new Map();
+
+  function formatSourceKind(action, kind = "") {
+    if (action === "spotify") return kind ? `Spotify ${kind}` : "Spotify";
+    if (action === "youtube") return kind ? `YouTube ${kind}` : "YouTube";
+    if (action === "app") return "TV App";
+    if (action === "on") return "Power On";
+    if (action === "off") return "Power Off";
+    return action || "";
+  }
+
+  function createMediaThumb(url, compact = false) {
+    const img = document.createElement("img");
+    img.className = compact ? "media-thumb-sm" : "media-thumb";
+    img.src = url;
+    img.alt = "";
+    img.loading = "lazy";
+    img.decoding = "async";
+    img.referrerPolicy = "no-referrer";
+    img.addEventListener("error", () => { img.hidden = true; });
+    return img;
+  }
+
+  function renderLivePreview(container, preview) {
+    container.replaceChildren();
+    if (!preview || (!preview.title && !preview.thumbnail)) {
+      container.hidden = true;
+      return;
+    }
+    if (preview.thumbnail) container.appendChild(createMediaThumb(preview.thumbnail, false));
+    const info = document.createElement("div");
+    info.className = "media-info";
+    const title = document.createElement("div");
+    title.className = "media-title";
+    title.textContent = preview.title || "Resolved media";
+    const sub = document.createElement("div");
+    sub.className = "media-sub";
+    sub.textContent = [formatSourceKind(preview.provider || preview.action, preview.kind), preview.author].filter(Boolean).join(" · ");
+    info.append(title, sub);
+    container.appendChild(info);
+    container.hidden = false;
+  }
+
+  function buildMediaChip(item, { compact = true, extraSub = "" } = {}) {
+    const wrap = document.createElement("div");
+    wrap.className = "media-preview-compact";
+    if (item.thumbnail) wrap.appendChild(createMediaThumb(item.thumbnail, compact));
+    const info = document.createElement("div");
+    info.className = "media-info";
+
+    const titleRow = document.createElement("div");
+    titleRow.className = "media-title-row";
+    const title = document.createElement("span");
+    title.className = "media-title";
+    if (item.title) {
+      title.textContent = item.title;
+    } else if (item.action === "on" || item.action === "off") {
+      title.textContent = formatSourceKind(item.action);
+    } else {
+      title.textContent = item.target || formatSourceKind(item.action);
+    }
+    titleRow.appendChild(title);
+    if (item.shuffle) {
+      const shBadge = document.createElement("span");
+      shBadge.className = "badge badge-nominal";
+      shBadge.textContent = "Shuffle";
+      titleRow.appendChild(shBadge);
+    }
+
+    const sub = document.createElement("div");
+    sub.className = "media-sub";
+    const parts = [formatSourceKind(item.action, item.kind)];
+    if (item.author) parts.push(item.author);
+    else if (!item.title && item.target && item.action !== "on" && item.action !== "off") parts.push(item.target);
+    if (extraSub) parts.push(extraSub);
+    sub.textContent = parts.filter(Boolean).join(" · ");
+    if (item.target) sub.title = item.target;
+
+    info.append(titleRow, sub);
+    wrap.appendChild(info);
+    return wrap;
+  }
+
+  function bindLivePreview(getAction, inputEl, previewEl) {
+    let timer = null;
+    let seq = 0;
+
+    async function fetchPreview() {
+      const action = getAction();
+      const target = inputEl.value.trim();
+      if (!["spotify", "youtube"].includes(action) || target.length < 11) {
+        renderLivePreview(previewEl, null);
+        return;
+      }
+      const key = `${action}|${target}`;
+      if (previewCache.has(key)) {
+        renderLivePreview(previewEl, previewCache.get(key));
+        return;
+      }
+      const mySeq = ++seq;
+      try {
+        const r = await fetch(`/api/preview?action=${encodeURIComponent(action)}&target=${encodeURIComponent(target)}`, {
+          headers: { Accept: "application/json" },
+        });
+        if (mySeq !== seq) return;
+        if (!r.ok) {
+          previewCache.set(key, null);
+          renderLivePreview(previewEl, null);
+          return;
+        }
+        const data = await r.json();
+        const preview = data.ok ? data.preview : null;
+        previewCache.set(key, preview);
+        renderLivePreview(previewEl, preview);
+      } catch {
+        if (mySeq === seq) renderLivePreview(previewEl, null);
+      }
+    }
+
+    function schedule(immediate = false) {
+      if (timer) clearTimeout(timer);
+      if (immediate) fetchPreview();
+      else timer = setTimeout(fetchPreview, 350);
+    }
+
+    inputEl.addEventListener("input", () => schedule(false));
+    inputEl.addEventListener("change", () => schedule(true));
+    return () => schedule(true);
+  }
+
+  bindLivePreview(() => "spotify", $("sp-url"), $("sp-preview"));
+  bindLivePreview(() => "youtube", $("yt-url"), $("yt-preview"));
+
+  const triggerPresetPreview = bindLivePreview(() => $("pr-action").value, $("pr-target"), $("pr-preview"));
+  function syncPresetControls() {
+    const act = $("pr-action").value;
+    $("pr-shuffle-wrap").hidden = !["spotify", "youtube"].includes(act);
+    $("pr-target").placeholder = act === "spotify" ? "spotify:playlist:..." : act === "youtube" ? "https://www.youtube.com/watch?v=..." : "hdmi1, jellyfin, or app ID";
+    triggerPresetPreview();
+  }
+  $("pr-action").addEventListener("change", syncPresetControls);
+  syncPresetControls();
+
+  const triggerTimerPreview = bindLivePreview(() => $("tm-action").value, $("tm-target"), $("tm-preview"));
+  function syncTimerControls() {
+    const act = $("tm-action").value;
+    $("tm-shuffle-wrap").hidden = !["spotify", "youtube"].includes(act);
+    triggerTimerPreview();
+  }
+  $("tm-action").addEventListener("change", syncTimerControls);
+  syncTimerControls();
+
+  /* ---- Dynamic Multi-Source Alarm Builder ---- */
+  const MAX_ALARM_SOURCES = 12;
+  const ALARM_SOURCE_OPTIONS = [
+    ["spotify", "Spotify"],
+    ["youtube", "YouTube"],
+    ["app", "App / Input"],
+    ["on", "Power On"],
+    ["off", "Power Off"],
+  ];
+  let sourceRowSeq = 0;
+
+  function setSourcesError(msg) {
+    const err = $("al-sources-err");
+    err.textContent = msg || "";
+    err.hidden = !msg;
+  }
+
+  function syncAlarmSourceChrome() {
+    const cards = Array.from($("al-sources").querySelectorAll(".source-card"));
+    const multi = cards.length > 1;
+    $("al-source-mode-wrap").hidden = !multi;
+    $("btn-add-source").disabled = cards.length >= MAX_ALARM_SOURCES;
+    cards.forEach((card, idx) => {
+      card.querySelector(".source-index").textContent = `Source ${String(idx + 1).padStart(2, "0")}`;
+      card.querySelector(".source-remove-btn").hidden = !multi;
+    });
+  }
+
+  function addAlarmSourceRow(initial = {}, focusNew = false) {
+    const container = $("al-sources");
+    if (container.querySelectorAll(".source-card").length >= MAX_ALARM_SOURCES) return;
+    const seq = ++sourceRowSeq;
+    const initAction = initial.action || "spotify";
+    const initLabel = (ALARM_SOURCE_OPTIONS.find(([v]) => v === initAction) || ALARM_SOURCE_OPTIONS[0])[1];
+    const comboKey = `al-src-${seq}-action`;
+
+    const card = document.createElement("div");
+    card.className = "source-card";
+
+    const header = document.createElement("div");
+    header.className = "source-card-header";
+    const idxLabel = document.createElement("span");
+    idxLabel.className = "source-index";
+    const rmBtn = document.createElement("button");
+    rmBtn.type = "button";
+    rmBtn.className = "btn btn-danger source-remove-btn";
+    rmBtn.textContent = "Remove";
+    header.append(idxLabel, rmBtn);
+
+    const row = document.createElement("div");
+    row.className = "form-row";
+
+    // Action combobox (Design Guide Section 2)
+    const actGroup = document.createElement("div");
+    actGroup.className = "form-group";
+    const actLbl = document.createElement("label");
+    actLbl.className = "form-label";
+    actLbl.htmlFor = `${comboKey}-input`;
+    actLbl.textContent = "Action";
+    const dd = document.createElement("div");
+    dd.className = "dropdown-container";
+    dd.dataset.combobox = comboKey;
+    dd.dataset.initial = initAction;
+    const ddField = document.createElement("div");
+    ddField.className = "dropdown-field";
+    const ddInput = document.createElement("input");
+    ddInput.id = `${comboKey}-input`;
+    ddInput.className = "custom-dropdown-input";
+    ddInput.type = "text";
+    ddInput.setAttribute("role", "combobox");
+    ddInput.setAttribute("aria-autocomplete", "list");
+    ddInput.setAttribute("aria-haspopup", "listbox");
+    ddInput.setAttribute("aria-expanded", "false");
+    ddInput.setAttribute("aria-controls", `${comboKey}-list`);
+    ddInput.value = initLabel;
+    ddField.append(ddInput, svgIcon("chevron-down", "icon chevron"));
+
+    const ddMenu = document.createElement("ul");
+    ddMenu.id = `${comboKey}-list`;
+    ddMenu.className = "dropdown-menu";
+    ddMenu.setAttribute("role", "listbox");
+    ddMenu.setAttribute("aria-label", "Source action");
+    ALARM_SOURCE_OPTIONS.forEach(([val, lbl]) => {
+      const li = document.createElement("li");
+      const sel = val === initAction;
+      li.className = sel ? "dropdown-item selected" : "dropdown-item";
+      li.id = `${comboKey}-opt-${val}`;
+      li.setAttribute("role", "option");
+      li.dataset.value = val;
+      li.setAttribute("aria-selected", String(sel));
+      li.textContent = lbl;
+      ddMenu.appendChild(li);
+    });
+    const ddEmpty = document.createElement("li");
+    ddEmpty.className = "dropdown-empty";
+    ddEmpty.hidden = true;
+    ddEmpty.textContent = "No matching options";
+    ddMenu.appendChild(ddEmpty);
+
+    const ddHidden = document.createElement("input");
+    ddHidden.type = "hidden";
+    ddHidden.id = comboKey;
+    ddHidden.className = "source-action-val";
+    ddHidden.value = initAction;
+    dd.append(ddField, ddMenu, ddHidden);
+    actGroup.append(actLbl, dd);
+
+    // Target input
+    const tgtGroup = document.createElement("div");
+    tgtGroup.className = "form-group";
+    const tgtLbl = document.createElement("label");
+    tgtLbl.className = "form-label";
+    tgtLbl.htmlFor = `al-src-${seq}-target`;
+    tgtLbl.textContent = "Target URL / URI / App";
+    const tgtInput = document.createElement("input");
+    tgtInput.id = `al-src-${seq}-target`;
+    tgtInput.className = "input-field mono source-target-val";
+    tgtInput.type = "text";
+    tgtInput.value = initial.target || "";
+    tgtGroup.append(tgtLbl, tgtInput);
+
+    row.append(actGroup, tgtGroup);
+
+    // Live preview strip
+    const previewEl = document.createElement("div");
+    previewEl.className = "media-preview";
+    previewEl.hidden = true;
+
+    // Per-source playlist shuffle switch (Design Guide Section 4)
+    const shRow = document.createElement("label");
+    shRow.className = "control-row";
+    const shCb = document.createElement("input");
+    shCb.id = `al-src-${seq}-shuffle`;
+    shCb.type = "checkbox";
+    shCb.className = "switch-input source-shuffle-val";
+    shCb.setAttribute("role", "switch");
+    shCb.checked = Boolean(initial.shuffle);
+    const shTrack = document.createElement("span");
+    shTrack.className = "switch-track";
+    const shThumb = document.createElement("span");
+    shThumb.className = "switch-thumb";
+    shTrack.appendChild(shThumb);
+    const shLbl = document.createElement("span");
+    shLbl.textContent = "Shuffle playlist";
+    shRow.append(shCb, shTrack, shLbl);
+
+    card.append(header, row, previewEl, shRow);
+    container.appendChild(card);
+    initCombobox(dd);
+
+    const triggerPreview = bindLivePreview(() => ddHidden.value, tgtInput, previewEl);
+
+    function syncCardFields() {
+      const act = ddHidden.value;
+      const needsTarget = act !== "on" && act !== "off";
+      const isMedia = act === "spotify" || act === "youtube";
+      tgtGroup.hidden = !needsTarget;
+      shRow.hidden = !isMedia;
+      tgtInput.placeholder =
+        act === "spotify" ? "https://open.spotify.com/playlist/..."
+        : act === "youtube" ? "https://www.youtube.com/playlist?list=..."
+        : "hdmi1, jellyfin, or app ID";
+      tgtInput.classList.remove("is-invalid");
+      setSourcesError("");
+      triggerPreview();
+    }
+
+    ddHidden.addEventListener("change", syncCardFields);
+    tgtInput.addEventListener("input", () => {
+      tgtInput.classList.remove("is-invalid");
+      setSourcesError("");
+    });
+    rmBtn.addEventListener("click", () => {
+      card.remove();
+      setSourcesError("");
+      syncAlarmSourceChrome();
+    });
+
+    syncCardFields();
+    syncAlarmSourceChrome();
+    if (focusNew) tgtInput.focus();
+  }
+
+  $("btn-add-source").addEventListener("click", () => {
+    addAlarmSourceRow({ action: "spotify", target: "", shuffle: false }, true);
+  });
+
+  addAlarmSourceRow({ action: "spotify", target: "spotify:playlist:032dDV9gW2AntcpPfOAoaS", shuffle: false }, false);
 
   /* ---- Volume Slider (Design Guide Section 4) ---- */
   const volSlider = $("vol-slider");
@@ -745,14 +1092,18 @@
     e.preventDefault();
     const target = $("sp-url").value.trim();
     const btn = e.currentTarget.querySelector('button[type="submit"]');
-    withButtonLoading(btn, "Launching…", () => api("/api/spotify", { target, volume: optVol("media-vol") }));
+    withButtonLoading(btn, "Launching…", () =>
+      api("/api/spotify", { target, volume: optVol("media-vol"), shuffle: $("sp-shuffle").checked })
+    );
   });
 
   $("form-youtube").addEventListener("submit", (e) => {
     e.preventDefault();
     const target = $("yt-url").value.trim();
     const btn = e.currentTarget.querySelector('button[type="submit"]');
-    withButtonLoading(btn, "Launching…", () => api("/api/youtube", { target, volume: optVol("media-vol") }));
+    withButtonLoading(btn, "Launching…", () =>
+      api("/api/youtube", { target, volume: optVol("media-vol"), shuffle: $("yt-shuffle").checked })
+    );
   });
 
   $("form-preset").addEventListener("submit", (e) => {
@@ -763,10 +1114,15 @@
     if (!target) { setFieldError("pr-target", "pr-target-err", "Enter a URL, URI, or app ID"); $("pr-target").focus(); return; }
     const btn = e.currentTarget.querySelector('button[type="submit"]');
     withButtonLoading(btn, "Saving…", () =>
-      api("/api/presets", { name, action: $("pr-action").value, target, volume: optVol("pr-vol") }).then(() => {
+      api("/api/presets", {
+        name, action: $("pr-action").value, target,
+        volume: optVol("pr-vol"), shuffle: $("pr-shuffle").checked,
+      }).then(() => {
         $("pr-name").value = "";
         $("pr-target").value = "";
         $("pr-vol").value = "";
+        $("pr-shuffle").checked = false;
+        renderLivePreview($("pr-preview"), null);
       })
     );
   });
@@ -777,12 +1133,34 @@
     const timeVal = $("al-time").value.trim();
     if (!name) { setFieldError("al-name", "al-name-err", "Enter an alarm name"); $("al-name").focus(); return; }
     if (!timeVal) { setFieldError("al-time", "al-time-err", "Choose an alarm time"); $("al-time").focus(); return; }
+    const cards = Array.from($("al-sources").querySelectorAll(".source-card"));
+    if (!cards.length) { setSourcesError("Add at least one alarm source"); return; }
+    const sources = [];
+    for (let i = 0; i < cards.length; i++) {
+      const card = cards[i];
+      const action = card.querySelector(".source-action-val").value;
+      const tgtEl = card.querySelector(".source-target-val");
+      const target = (action === "on" || action === "off") ? "" : tgtEl.value.trim();
+      const shuffle = (action === "spotify" || action === "youtube") ? card.querySelector(".source-shuffle-val").checked : false;
+      if (action === "app" && !target) {
+        tgtEl.classList.add("is-invalid");
+        setSourcesError(`Source ${i + 1}: enter a TV app ID or name`);
+        tgtEl.focus();
+        return;
+      }
+      sources.push({ action, target, shuffle });
+    }
+    setSourcesError("");
     const days = $("al-days").value === "custom" ? $("al-days-custom").value.trim() : $("al-days").value;
     const btn = e.currentTarget.querySelector('button[type="submit"]');
     withButtonLoading(btn, "Saving…", () =>
       api("/api/alarms", {
-        name, time: timeVal, days, action: $("al-action").value,
-        target: $("al-target").value.trim(), volume: optVol("al-vol"),
+        name,
+        time: timeVal,
+        days,
+        source_mode: $("al-source-mode").value,
+        sources,
+        volume: optVol("al-vol"),
       }).then(() => { $("al-name").value = ""; })
     );
   });
@@ -798,6 +1176,7 @@
       api("/api/timers", {
         name, duration, action: $("tm-action").value,
         target: $("tm-target").value.trim(), volume: optVol("tm-vol"),
+        shuffle: $("tm-shuffle").checked,
       })
     );
   });
@@ -867,13 +1246,39 @@
         row.className = "record-row";
         const main = document.createElement("div");
         main.className = "record-main";
-        const title = document.createElement("div");
-        title.className = "record-title";
-        title.textContent = p.name;
-        const meta = document.createElement("div");
-        meta.className = "record-mono";
-        meta.textContent = `${p.action} · ${p.target}` + (p.volume != null ? ` · vol ${p.volume}` : "");
-        main.append(title, meta);
+
+        const wrap = document.createElement("div");
+        wrap.className = "media-preview-compact";
+        if (p.thumbnail) wrap.appendChild(createMediaThumb(p.thumbnail, false));
+        const info = document.createElement("div");
+        info.className = "media-info";
+
+        const titleRow = document.createElement("div");
+        titleRow.className = "record-title";
+        const nameEl = document.createElement("span");
+        nameEl.textContent = p.name;
+        titleRow.appendChild(nameEl);
+        if (p.shuffle) {
+          const sh = document.createElement("span");
+          sh.className = "badge badge-nominal";
+          sh.textContent = "Shuffle";
+          titleRow.appendChild(sh);
+        }
+
+        const sub = document.createElement("div");
+        sub.className = p.title ? "media-sub" : "record-mono";
+        const parts = [];
+        if (p.title) parts.push(p.title);
+        parts.push(formatSourceKind(p.action, p.kind));
+        if (p.author) parts.push(p.author);
+        else if (!p.title && p.target) parts.push(p.target);
+        if (p.volume != null) parts.push(`vol ${p.volume}`);
+        sub.textContent = parts.filter(Boolean).join(" · ");
+        if (p.target) sub.title = p.target;
+
+        info.append(titleRow, sub);
+        wrap.appendChild(info);
+        main.appendChild(wrap);
 
         const actions = document.createElement("div");
         actions.className = "row-wrap";
@@ -893,7 +1298,7 @@
       }
     }
 
-    // Alarms (with Design Guide Section 4 Switches + native Rename Dialog)
+    // Alarms (with Design Guide Section 4 Switches, multi-source previews + native Rename Dialog)
     const alList = $("alarms-list");
     alList.replaceChildren();
     if (!alarms.length) {
@@ -934,10 +1339,28 @@
         stBadge.textContent = a.enabled ? "Enabled" : "Paused";
         titleRow.append(switchLabel, stBadge);
 
+        const sources = Array.isArray(a.sources) && a.sources.length
+          ? a.sources
+          : [{ action: a.action, target: a.target, shuffle: Boolean(a.shuffle), title: a.title, thumbnail: a.thumbnail }];
+        if (sources.length > 1) {
+          const modeBadge = document.createElement("span");
+          modeBadge.className = "badge badge-nominal";
+          modeBadge.textContent = `${a.source_mode === "sequence" ? "Rotate" : "Shuffle"} · ${sources.length} sources`;
+          titleRow.appendChild(modeBadge);
+        }
+
         const meta = document.createElement("div");
         meta.className = "record-mono";
-        meta.textContent = `${a.days} @ ${a.time} · ${a.action}` + (a.target ? ` ${a.target}` : "") + (a.volume != null ? ` · vol ${a.volume}` : "");
+        meta.textContent = `${a.days} @ ${a.time}` + (a.volume != null ? ` · vol ${a.volume}` : "");
         main.append(titleRow, meta);
+
+        const srcList = document.createElement("div");
+        srcList.className = "alarm-sources-list";
+        sources.forEach((src) => {
+          srcList.appendChild(buildMediaChip(src, { compact: true }));
+        });
+        main.appendChild(srcList);
+
         if (a.next_trigger) {
           const nxt = document.createElement("div");
           nxt.className = "record-meta";
@@ -998,8 +1421,16 @@
         title.append(nameEl, badgeEl);
         const meta = document.createElement("div");
         meta.className = "record-mono";
-        meta.textContent = `Fires at ${(t.fire_at || "").slice(11, 19)} · ${t.action}` + (t.target ? ` ${t.target}` : "");
+        meta.textContent = `Fires at ${(t.fire_at || "").slice(11, 19)}` + (t.volume != null ? ` · vol ${t.volume}` : "");
         main.append(title, meta);
+        if (t.title || t.thumbnail || t.action !== "off") {
+          const srcWrap = document.createElement("div");
+          srcWrap.className = "alarm-sources-list";
+          srcWrap.appendChild(buildMediaChip(t, { compact: true }));
+          main.appendChild(srcWrap);
+        } else {
+          meta.textContent += " · Power Off";
+        }
 
         const cancelBtn = document.createElement("button");
         cancelBtn.type = "button";

@@ -3,7 +3,9 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta name="color-scheme" content="dark light" />
 <title>TV Control</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg" />
 <link rel="stylesheet" href="/app.css" />
 </head>
 <body>
@@ -218,15 +220,19 @@
                 <label class="form-label" for="sp-url">Spotify URL or URI</label>
                 <input id="sp-url" class="input-field mono" type="text" placeholder="https://open.spotify.com/playlist/..." />
                 <span class="input-error" id="sp-url-err" role="alert" hidden></span>
+                <div id="sp-preview" class="media-preview" hidden></div>
               </div>
-              <div class="form-row">
-                <div class="form-group">
-                  <label class="form-label" for="media-vol">Volume override (0–50)</label>
-                  <input id="media-vol" class="input-field mono" type="number" min="0" max="50" placeholder="Current" />
-                </div>
-                <div class="form-group col-end">
-                  <button type="submit" class="btn btn-primary">Play Spotify</button>
-                </div>
+              <div class="row-wrap row-between">
+                <label class="control-row">
+                  <input id="sp-shuffle" type="checkbox" class="switch-input" role="switch" />
+                  <span class="switch-track"><span class="switch-thumb"></span></span>
+                  <span>Shuffle playlist</span>
+                </label>
+                <button type="submit" class="btn btn-primary">Play Spotify</button>
+              </div>
+              <div class="form-group">
+                <label class="form-label" for="media-vol">Volume override (0–50)</label>
+                <input id="media-vol" class="input-field mono" type="number" min="0" max="50" placeholder="Current" />
               </div>
             </form>
 
@@ -235,8 +241,14 @@
                 <label class="form-label" for="yt-url">YouTube video or playlist URL</label>
                 <input id="yt-url" class="input-field mono" type="text" placeholder="https://www.youtube.com/watch?v=..." />
                 <span class="input-error" id="yt-url-err" role="alert" hidden></span>
+                <div id="yt-preview" class="media-preview" hidden></div>
               </div>
-              <div class="row-wrap">
+              <div class="row-wrap row-between">
+                <label class="control-row">
+                  <input id="yt-shuffle" type="checkbox" class="switch-input" role="switch" checked />
+                  <span class="switch-track"><span class="switch-thumb"></span></span>
+                  <span>Shuffle playlist</span>
+                </label>
                 <button type="submit" class="btn btn-secondary">Play YouTube</button>
               </div>
             </form>
@@ -282,7 +294,13 @@
                   <input id="pr-vol" class="input-field mono" type="number" min="0" max="50" placeholder="Optional" />
                 </div>
               </div>
-              <div class="row-wrap">
+              <div id="pr-preview" class="media-preview" hidden></div>
+              <div class="row-wrap row-between">
+                <label class="control-row" id="pr-shuffle-wrap">
+                  <input id="pr-shuffle" type="checkbox" class="switch-input" role="switch" />
+                  <span class="switch-track"><span class="switch-thumb"></span></span>
+                  <span>Shuffle playlist</span>
+                </label>
                 <button type="submit" class="btn btn-primary">Save Preset</button>
               </div>
             </form>
@@ -334,22 +352,19 @@
                   </div>
                 </div>
 
-                <div class="form-group">
-                  <label class="form-label" for="al-action-input">Action</label>
-                  <div class="dropdown-container" data-combobox="al-action" data-initial="spotify">
+                <div class="form-group" id="al-source-mode-wrap" hidden>
+                  <label class="form-label" for="al-source-mode-input">Source order</label>
+                  <div class="dropdown-container" data-combobox="al-source-mode" data-initial="shuffle">
                     <div class="dropdown-field">
-                      <input id="al-action-input" class="custom-dropdown-input" type="text" role="combobox" aria-autocomplete="list" aria-haspopup="listbox" aria-expanded="false" aria-controls="al-action-list" value="Spotify" />
+                      <input id="al-source-mode-input" class="custom-dropdown-input" type="text" role="combobox" aria-autocomplete="list" aria-haspopup="listbox" aria-expanded="false" aria-controls="al-source-mode-list" value="Shuffle (random)" />
                       <svg class="icon chevron" aria-hidden="true" focusable="false"><use href="#lucide-chevron-down"></use></svg>
                     </div>
-                    <ul id="al-action-list" class="dropdown-menu" role="listbox" aria-label="Alarm action">
-                      <li class="dropdown-item selected" role="option" id="al-act-opt-spotify" data-value="spotify" aria-selected="true">Spotify</li>
-                      <li class="dropdown-item" role="option" id="al-act-opt-youtube" data-value="youtube" aria-selected="false">YouTube</li>
-                      <li class="dropdown-item" role="option" id="al-act-opt-app" data-value="app" aria-selected="false">App / Input</li>
-                      <li class="dropdown-item" role="option" id="al-act-opt-on" data-value="on" aria-selected="false">Power On</li>
-                      <li class="dropdown-item" role="option" id="al-act-opt-off" data-value="off" aria-selected="false">Power Off</li>
+                    <ul id="al-source-mode-list" class="dropdown-menu" role="listbox" aria-label="Multi-source selection mode">
+                      <li class="dropdown-item selected" role="option" id="al-sm-opt-shuffle" data-value="shuffle" aria-selected="true">Shuffle (random)</li>
+                      <li class="dropdown-item" role="option" id="al-sm-opt-sequence" data-value="sequence" aria-selected="false">Rotate in order</li>
                       <li class="dropdown-empty" hidden>No matching options</li>
                     </ul>
-                    <input type="hidden" id="al-action" value="spotify" />
+                    <input type="hidden" id="al-source-mode" value="shuffle" />
                   </div>
                 </div>
               </div>
@@ -360,9 +375,15 @@
               </div>
 
               <div class="form-group">
-                <label class="form-label" for="al-target">Target URL, URI, or app ID</label>
-                <input id="al-target" class="input-field mono" type="text" value="spotify:playlist:032dDV9gW2AntcpPfOAoaS" />
-                <span class="input-error" id="al-target-err" role="alert" hidden></span>
+                <div class="row-wrap row-between">
+                  <span class="form-label">Sources</span>
+                  <button type="button" id="btn-add-source" class="btn btn-secondary">
+                    <svg class="icon icon-sm" aria-hidden="true" focusable="false"><use href="#lucide-plus"></use></svg>
+                    Add source
+                  </button>
+                </div>
+                <div id="al-sources" class="sources-stack"></div>
+                <span class="input-error" id="al-sources-err" role="alert" hidden></span>
               </div>
 
               <div class="form-row">
@@ -453,9 +474,15 @@
               <div class="form-group">
                 <label class="form-label" for="tm-target">Target URL or app ID</label>
                 <input id="tm-target" class="input-field mono" type="text" placeholder="Optional for Spotify, YouTube, or App" />
+                <div id="tm-preview" class="media-preview" hidden></div>
               </div>
 
-              <div class="row-wrap">
+              <div class="row-wrap row-between">
+                <label class="control-row" id="tm-shuffle-wrap" hidden>
+                  <input id="tm-shuffle" type="checkbox" class="switch-input" role="switch" />
+                  <span class="switch-track"><span class="switch-thumb"></span></span>
+                  <span>Shuffle playlist</span>
+                </label>
                 <button type="submit" class="btn btn-primary">Start Timer</button>
               </div>
             </form>
