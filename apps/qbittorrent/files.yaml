@@ -41,6 +41,11 @@ spec:
     metadata: {labels: {app: download-files}}
     spec:
       automountServiceAccountToken: false
+      tolerations:
+        - key: dedicated
+          operator: Equal
+          value: torrenting
+          effect: NoSchedule
       securityContext:
         runAsNonRoot: true
         runAsUser: 1000

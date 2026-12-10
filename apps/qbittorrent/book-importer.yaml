@@ -34,6 +34,11 @@ spec:
         metadata: {labels: {app: book-importer}}
         spec:
           automountServiceAccountToken: false
+          tolerations:
+            - key: dedicated
+              operator: Equal
+              value: torrenting
+              effect: NoSchedule
           restartPolicy: Never
           securityContext:
             runAsNonRoot: true

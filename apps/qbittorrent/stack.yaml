@@ -64,6 +64,11 @@ spec:
     metadata: {labels: {app: qbittorrent}}
     spec:
       automountServiceAccountToken: false
+      tolerations:
+        - key: dedicated
+          operator: Equal
+          value: torrenting
+          effect: NoSchedule
       terminationGracePeriodSeconds: 1800
       dnsPolicy: None
       dnsConfig:
