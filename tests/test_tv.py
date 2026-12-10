@@ -740,3 +740,31 @@ class TVServerHTTPAndCLITests(unittest.TestCase):
         after_payload = json.loads(after_del)
         self.assertEqual(after_payload['total'], 1)
         self.assertEqual(after_payload['logs'][0]['message'], 'Cleared logs')
+
+    def test_detect_media_action_and_unified_play_and_preset(self):
+        self.assertEqual(tv_server.detect_media_action('https://open.spotify.com/playlist/032dDV9gW2AntcpPfOAoaS'), 'spotify')
+        self.assertEqual(tv_server.detect_media_action('spotify:track:2gKewcQZEV1fqoWH81RUDk'), 'spotify')
+        self.assertEqual(tv_server.detect_media_action('https://youtu.be/dQw4w9WgXcQ'), 'youtube')
+        self.assertEqual(tv_server.detect_media_action('PL1234567890abcdef'), 'youtube')
+        self.assertEqual(tv_server.detect_media_action('https://www.primevideo.com/detail/0N4FTQ4SLZT4K8KO6HFP7XSI1D'), 'show')
+        self.assertEqual(tv_server.detect_media_action('https://therokuchannel.roku.com/details/10e1bde7c1d956d494b83d0e54b1c962/murder-house-flip'), 'show')
+        self.assertEqual(tv_server.detect_media_action('roku:10e1bde7c1d956d494b83d0e54b1c962'), 'show')
+        self.assertEqual(tv_server.detect_media_action('hdmi1'), 'app')
+
+        st_play, _, play_body = self.raw_request(
+            'POST',
+            '/api/play',
+            json.dumps({'target': 'https://youtu.be/dQw4w9WgXcQ'}).encode('utf-8'),
+            headers={'Content-Type': 'application/json'},
+        )
+        self.assertEqual(st_play, 200, play_body)
+        self.assertIn('YouTube', json.loads(play_body)['message'])
+
+        st_pr, _, pr_body = self.raw_request(
+            'POST',
+            '/api/presets',
+            json.dumps({'target': 'https://open.spotify.com/playlist/032dDV9gW2AntcpPfOAoaS'}).encode('utf-8'),
+            headers={'Content-Type': 'application/json'},
+        )
+        self.assertEqual(st_pr, 200, pr_body)
+        self.assertEqual(json.loads(pr_body)['preset']['action'], 'spotify')

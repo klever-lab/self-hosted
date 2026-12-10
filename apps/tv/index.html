@@ -204,47 +204,17 @@
       <section class="tab-panel" role="tabpanel" id="panel-media" aria-labelledby="tab-btn-media" hidden>
         <div class="panel-grid">
           <div class="panel-block">
-            <h2 class="block-heading"><span class="ord">01</span>Play Now</h2>
-            <form id="form-spotify" class="form-stack" novalidate>
+            <h2 class="block-heading"><span class="ord">01</span><span id="pr-form-title">Play &amp; Save</span></h2>
+            <form id="form-preset" class="form-stack" novalidate>
               <div class="form-group">
-                <label class="form-label" for="sp-url">Spotify URL or URI</label>
-                <input id="sp-url" class="input-field mono" type="text" placeholder="https://open.spotify.com/playlist/..." />
-                <span class="input-error" id="sp-url-err" role="alert" hidden></span>
-                <div id="sp-preview" class="media-preview" hidden></div>
+                <div class="row-wrap row-between">
+                  <label class="form-label" for="pr-target">Media URL, URI, or App <span class="required-star" aria-hidden="true">*</span></label>
+                  <span id="pr-detected-badge" class="badge badge-nominal" hidden></span>
+                </div>
+                <input id="pr-target" class="input-field mono" type="text" required placeholder="Paste Spotify, YouTube, Prime, Roku Channel, Tubi, Netflix, or app..." />
+                <span class="input-error" id="pr-target-err" role="alert" hidden></span>
+                <div id="pr-preview" class="media-preview" hidden></div>
               </div>
-              <div class="row-wrap row-between">
-                <label class="control-row">
-                  <input id="sp-shuffle" type="checkbox" class="switch-input" role="switch" />
-                  <span class="switch-track"><span class="switch-thumb"></span></span>
-                  <span>Shuffle playlist</span>
-                </label>
-                <button type="submit" class="btn btn-primary">Play Spotify</button>
-              </div>
-              <div class="form-group">
-                <label class="form-label" for="media-vol">Volume override (0–50)</label>
-                <input id="media-vol" class="input-field mono" type="number" min="0" max="50" placeholder="Current" />
-              </div>
-            </form>
-
-            <form id="form-youtube" class="form-stack" novalidate>
-              <div class="form-group">
-                <label class="form-label" for="yt-url">YouTube video or playlist URL</label>
-                <input id="yt-url" class="input-field mono" type="text" placeholder="https://www.youtube.com/watch?v=..." />
-                <span class="input-error" id="yt-url-err" role="alert" hidden></span>
-                <div id="yt-preview" class="media-preview" hidden></div>
-              </div>
-              <div class="row-wrap row-between">
-                <label class="control-row">
-                  <input id="yt-shuffle" type="checkbox" class="switch-input" role="switch" checked />
-                  <span class="switch-track"><span class="switch-thumb"></span></span>
-                  <span>Shuffle playlist</span>
-                </label>
-                <button type="submit" class="btn btn-secondary">Play YouTube</button>
-              </div>
-            </form>
-
-            <form id="form-preset" class="form-stack preset-form-section" novalidate>
-              <h2 class="block-heading"><span class="ord">02</span><span id="pr-form-title">Add Preset</span></h2>
               <div class="form-row">
                 <div class="form-group">
                   <label class="form-label" for="pr-name">Name</label>
@@ -252,38 +222,13 @@
                   <span class="input-error" id="pr-name-err" role="alert" hidden></span>
                 </div>
                 <div class="form-group">
-                  <label class="form-label" for="pr-action-input">Type</label>
-                  <div class="dropdown-container" data-combobox="pr-action" data-initial="spotify">
-                    <div class="dropdown-field">
-                      <input id="pr-action-input" class="custom-dropdown-input" type="text" role="combobox" aria-autocomplete="list" aria-haspopup="listbox" aria-expanded="false" aria-controls="pr-action-list" value="Spotify" />
-                      <svg class="icon chevron" aria-hidden="true" focusable="false"><use href="#lucide-chevron-down"></use></svg>
-                    </div>
-                    <ul id="pr-action-list" class="dropdown-menu" role="listbox" aria-label="Preset type">
-                      <li class="dropdown-item selected" role="option" id="pr-opt-spotify" data-value="spotify" aria-selected="true">Spotify</li>
-                      <li class="dropdown-item" role="option" id="pr-opt-youtube" data-value="youtube" aria-selected="false">YouTube</li>
-                      <li class="dropdown-item" role="option" id="pr-opt-show" data-value="show" aria-selected="false">TV Show / Movie</li>
-                      <li class="dropdown-item" role="option" id="pr-opt-app" data-value="app" aria-selected="false">TV App</li>
-                      <li class="dropdown-empty" hidden>No matching options</li>
-                    </ul>
-                    <input type="hidden" id="pr-action" value="spotify" />
-                  </div>
-                </div>
-              </div>
-              <div class="form-row">
-                <div class="form-group">
-                  <label class="form-label" for="pr-target">Target URL or ID <span class="required-star" aria-hidden="true">*</span></label>
-                  <input id="pr-target" class="input-field mono" type="text" required placeholder="spotify:playlist:..." />
-                  <span class="input-error" id="pr-target-err" role="alert" hidden></span>
-                </div>
-                <div class="form-group">
                   <label class="form-label" for="pr-vol">Volume (0–50)</label>
-                  <input id="pr-vol" class="input-field mono" type="number" min="0" max="50" placeholder="Optional" />
+                  <input id="pr-vol" class="input-field mono" type="number" min="0" max="50" placeholder="Current" />
                 </div>
               </div>
-              <div id="pr-preview" class="media-preview" hidden></div>
               <div class="row-wrap row-between">
                 <div class="row-wrap">
-                  <label class="control-row" id="pr-shuffle-wrap">
+                  <label class="control-row" id="pr-shuffle-wrap" hidden>
                     <input id="pr-shuffle" type="checkbox" class="switch-input" role="switch" />
                     <span class="switch-track"><span class="switch-thumb"></span></span>
                     <span>Shuffle playlist</span>
@@ -296,14 +241,15 @@
                 </div>
                 <div class="row-wrap">
                   <button type="button" id="btn-preset-cancel" class="btn btn-secondary" hidden>Cancel</button>
-                  <button type="submit" id="btn-preset-submit" class="btn btn-primary">Save Preset</button>
+                  <button type="button" id="btn-preset-submit" class="btn btn-secondary">Save</button>
+                  <button type="submit" id="btn-media-play" class="btn btn-primary">Play</button>
                 </div>
               </div>
             </form>
           </div>
 
           <div class="panel-block">
-            <h2 class="block-heading"><span class="ord">03</span>Saved Presets</h2>
+            <h2 class="block-heading"><span class="ord">02</span>Saved Presets</h2>
             <div id="presets-list" class="record-list presets-scroll"></div>
           </div>
         </div>

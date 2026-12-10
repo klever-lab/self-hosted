@@ -569,31 +569,82 @@
     return (immediate = true) => schedule(immediate);
   }
 
-  bindLivePreview(() => "spotify", $("sp-url"), $("sp-preview"));
-  bindLivePreview(() => "youtube", $("yt-url"), $("yt-preview"));
+  const SHOW_SHORT_RE = /^(?:jellyfin|prime|disney|appletv|apple|crave|paramount|tubi|netflix|roku|rokuchannel):(?:(?:series|movie|episode|live):)?[A-Za-z0-9._-]{2,128}$/i;
+  let editingPresetAction = "";
+  let autoPinnedShow = false;
+
+  function detectMediaAction(raw) {
+    const s = String(raw || "").trim();
+    if (!s) return "";
+    if (/^spotify:/i.test(s)) return "spotify";
+    if (/^(?:PL|OL|RD|UU)[A-Za-z0-9_-]{8,62}$/.test(s)) return "youtube";
+    if (SHOW_SHORT_RE.test(s)) return "show";
+    if (/^https?:\/\//i.test(s)) {
+      try {
+        const u = new URL(s);
+        const h = (u.hostname || "").toLowerCase();
+        const p = (u.pathname || "").toLowerCase();
+        const hash = (u.hash || "").toLowerCase();
+        if (h === "spotify.com" || h.endsWith(".spotify.com")) return "spotify";
+        if (h === "youtu.be" || h === "www.youtu.be" || h === "youtube.com" || h.endsWith(".youtube.com")) return "youtube";
+        if (
+          h === "therokuchannel.roku.com" ||
+          h.endsWith(".therokuchannel.roku.com") ||
+          h.includes("primevideo.com") ||
+          h.startsWith("amazon.") ||
+          h.includes(".amazon.") ||
+          h.includes("disneyplus.com") ||
+          h.includes("tv.apple.com") ||
+          h.includes("crave.ca") ||
+          h.includes("paramountplus.com") ||
+          h.includes("tubitv.com") ||
+          h.includes("netflix.com") ||
+          h.includes("jellyfin") ||
+          ((p.includes("details") || hash.includes("details")) && (u.searchParams.has("id") || hash.includes("id=")))
+        ) {
+          return "show";
+        }
+      } catch {}
+    }
+    return "app";
+  }
+
+  function currentMediaAction() {
+    const detected = detectMediaAction($("pr-target").value);
+    return detected || editingPresetAction || "";
+  }
 
   const triggerPresetPreview = bindLivePreview(
-    () => $("pr-action").value,
+    () => currentMediaAction(),
     $("pr-target"),
     $("pr-preview"),
     () => $("pr-name").value
   );
-  $("pr-name").addEventListener("input", () => {
-    if ($("pr-action").value === "show") triggerPresetPreview(false);
-  });
-  function syncPresetControls() {
-    const act = $("pr-action").value;
-    $("pr-shuffle-wrap").hidden = !["spotify", "youtube"].includes(act);
-    $("pr-target").placeholder =
-      act === "spotify" ? "spotify:playlist:..."
-      : act === "youtube" ? "https://www.youtube.com/watch?v=..."
-      : act === "show" ? "Prime, Roku Channel, Jellyfin, Disney+, Apple TV, Crave, Tubi, or Netflix URL"
-      : "hdmi1, jellyfin, or app ID";
-    if (act === "show") $("pr-favorite").checked = true;
-    triggerPresetPreview(true);
+
+  function syncMediaComposer() {
+    const act = currentMediaAction();
+    const badge = $("pr-detected-badge");
+    const labels = { spotify: "Spotify", youtube: "YouTube", show: "TV Show / Movie", app: "TV App" };
+    badge.hidden = !act;
+    badge.textContent = labels[act] || "";
+    $("pr-shuffle-wrap").hidden = act !== "spotify" && act !== "youtube";
+    if (!editingPresetSlug) {
+      if (act === "show" && !autoPinnedShow) {
+        $("pr-favorite").checked = true;
+        autoPinnedShow = true;
+      } else if (!act) {
+        autoPinnedShow = false;
+      }
+    }
+    setFieldError("pr-target", "pr-target-err", "");
   }
-  $("pr-action").addEventListener("change", syncPresetControls);
-  syncPresetControls();
+
+  $("pr-target").addEventListener("input", syncMediaComposer);
+  $("pr-target").addEventListener("change", syncMediaComposer);
+  $("pr-name").addEventListener("input", () => {
+    if (currentMediaAction() === "show") triggerPresetPreview(false);
+  });
+  syncMediaComposer();
 
   const triggerTimerPreview = bindLivePreview(() => $("tm-action").value, $("tm-target"), $("tm-preview"));
   function syncTimerControls() {
@@ -1371,24 +1422,7 @@
     api("/api/type", { text: val }).then(() => { $("tv-text").value = ""; });
   });
 
-  $("form-spotify").addEventListener("submit", (e) => {
-    e.preventDefault();
-    const target = $("sp-url").value.trim();
-    const btn = e.currentTarget.querySelector('button[type="submit"]');
-    withButtonLoading(btn, "Launching…", () =>
-      api("/api/spotify", { target, volume: optVol("media-vol"), shuffle: $("sp-shuffle").checked })
-    );
-  });
-
-  $("form-youtube").addEventListener("submit", (e) => {
-    e.preventDefault();
-    const target = $("yt-url").value.trim();
-    const btn = e.currentTarget.querySelector('button[type="submit"]');
-    withButtonLoading(btn, "Launching…", () =>
-      api("/api/youtube", { target, volume: optVol("media-vol"), shuffle: $("yt-shuffle").checked })
-    );
-  });
-
+  const favArtRatioCache = new Map();
   const favMarquee = {
     x: 0,
     unitW: 0,
@@ -1485,8 +1519,44 @@
       img.draggable = false;
       img.decoding = "async";
       img.referrerPolicy = "no-referrer";
-      img.addEventListener("error", () => img.replaceWith(placeholder));
+
+      const applyFramedLayout = (ratio) => {
+        if (!(ratio > 0 && ratio < 1.3)) return;
+        card.classList.add("fav-card--framed");
+        if (!card.querySelector(".fav-backdrop")) {
+          const bg = document.createElement("img");
+          bg.className = "fav-backdrop";
+          bg.src = p.thumbnail;
+          bg.alt = "";
+          bg.setAttribute("aria-hidden", "true");
+          bg.draggable = false;
+          bg.decoding = "async";
+          bg.referrerPolicy = "no-referrer";
+          card.insertBefore(bg, card.firstChild);
+        }
+      };
+
+      const classifyArt = () => {
+        if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+          const ratio = img.naturalWidth / img.naturalHeight;
+          favArtRatioCache.set(p.thumbnail, ratio);
+          applyFramedLayout(ratio);
+        }
+      };
+
+      img.addEventListener("load", classifyArt);
+      img.addEventListener("error", () => {
+        card.classList.remove("fav-card--framed");
+        card.querySelector(".fav-backdrop")?.remove();
+        img.replaceWith(placeholder);
+      });
       card.appendChild(img);
+
+      if (favArtRatioCache.has(p.thumbnail)) {
+        applyFramedLayout(favArtRatioCache.get(p.thumbnail));
+      } else if (img.complete && img.naturalWidth > 0) {
+        classifyArt();
+      }
     } else {
       card.appendChild(placeholder);
     }
@@ -1717,70 +1787,115 @@
 
   function enterPresetEditMode(preset) {
     editingPresetSlug = preset.slug;
+    editingPresetAction = preset.action || "";
     $("pr-form-title").textContent = "Edit Preset";
     $("btn-preset-submit").textContent = "Save Changes";
+    $("btn-preset-submit").className = "btn btn-primary";
+    $("btn-media-play").className = "btn btn-secondary";
     $("btn-preset-cancel").hidden = false;
     $("pr-name").value = preset.name || "";
-    setComboboxValue("pr-action", preset.action || "spotify");
     $("pr-target").value = preset.target || "";
     $("pr-vol").value = preset.volume != null ? String(preset.volume) : "";
     $("pr-shuffle").checked = Boolean(preset.shuffle);
     $("pr-favorite").checked = Boolean(preset.favorite);
     setFieldError("pr-name", "pr-name-err", "");
     setFieldError("pr-target", "pr-target-err", "");
+    syncMediaComposer();
     triggerPresetPreview(true);
     if (state) render(state);
     $("form-preset").scrollIntoView({ behavior: reducedMotion() ? "auto" : "smooth", block: "nearest" });
-    $("pr-name").focus();
+    $("pr-target").focus();
   }
 
   function exitPresetEditMode() {
     editingPresetSlug = "";
-    $("pr-form-title").textContent = "Add Preset";
-    $("btn-preset-submit").textContent = "Save Preset";
+    editingPresetAction = "";
+    autoPinnedShow = false;
+    $("pr-form-title").textContent = "Play & Save";
+    $("btn-preset-submit").textContent = "Save";
+    $("btn-preset-submit").className = "btn btn-secondary";
+    $("btn-media-play").className = "btn btn-primary";
     $("btn-preset-cancel").hidden = true;
     $("pr-name").value = "";
-    setComboboxValue("pr-action", "spotify");
     $("pr-target").value = "";
     $("pr-vol").value = "";
     $("pr-shuffle").checked = false;
     $("pr-favorite").checked = false;
     setFieldError("pr-name", "pr-name-err", "");
     setFieldError("pr-target", "pr-target-err", "");
+    syncMediaComposer();
     renderLivePreview($("pr-preview"), null);
     if (state) render(state);
   }
 
-  $("btn-preset-cancel").addEventListener("click", exitPresetEditMode);
+  function playCurrentMedia() {
+    const target = $("pr-target").value.trim();
+    if (!target) {
+      setFieldError("pr-target", "pr-target-err", "Enter a URL, URI, or app name");
+      $("pr-target").focus();
+      return;
+    }
+    const action = currentMediaAction() || "app";
+    setFieldError("pr-target", "pr-target-err", "");
+    withButtonLoading($("btn-media-play"), "Playing…", () =>
+      api("/api/play", {
+        action,
+        target,
+        volume: optVol("pr-vol"),
+        shuffle: (action === "spotify" || action === "youtube") ? $("pr-shuffle").checked : false,
+      })
+    );
+  }
 
-  $("form-preset").addEventListener("submit", (e) => {
-    e.preventDefault();
+  function saveCurrentPreset() {
     const name = $("pr-name").value.trim();
     const target = $("pr-target").value.trim();
     setFieldError("pr-name", "pr-name-err", "");
-    if (!target) { setFieldError("pr-target", "pr-target-err", "Enter a URL, URI, or app ID"); $("pr-target").focus(); return; }
+    if (!target) {
+      setFieldError("pr-target", "pr-target-err", "Enter a URL, URI, or app ID");
+      $("pr-target").focus();
+      return;
+    }
+    const action = currentMediaAction() || "app";
     const btn = $("btn-preset-submit");
     const targetSlug = editingPresetSlug;
     const path = targetSlug ? `/api/presets/${encodeURIComponent(targetSlug)}` : "/api/presets";
     const method = targetSlug ? "PATCH" : "POST";
     withButtonLoading(btn, "Saving…", () =>
       api(path, {
-        name, action: $("pr-action").value, target,
-        volume: optVol("pr-vol"), shuffle: $("pr-shuffle").checked,
+        name,
+        action,
+        target,
+        volume: optVol("pr-vol"),
+        shuffle: (action === "spotify" || action === "youtube") ? $("pr-shuffle").checked : false,
         favorite: $("pr-favorite").checked,
       }, method)
     ).then(() => {
       if (targetSlug) {
         exitPresetEditMode();
       } else {
+        autoPinnedShow = false;
         $("pr-name").value = "";
         $("pr-target").value = "";
         $("pr-vol").value = "";
         $("pr-shuffle").checked = false;
         $("pr-favorite").checked = false;
+        syncMediaComposer();
         renderLivePreview($("pr-preview"), null);
       }
     });
+  }
+
+  $("btn-preset-cancel").addEventListener("click", exitPresetEditMode);
+  $("btn-preset-submit").addEventListener("click", saveCurrentPreset);
+  $("btn-media-play").addEventListener("click", (e) => {
+    e.preventDefault();
+    playCurrentMedia();
+  });
+  $("form-preset").addEventListener("submit", (e) => {
+    e.preventDefault();
+    if (editingPresetSlug) saveCurrentPreset();
+    else playCurrentMedia();
   });
 
   $("form-alarm").addEventListener("submit", (e) => {

@@ -689,6 +689,29 @@ def parse_show_target(raw: str) -> dict:
     raise ValueError("Enter a supported show URL (The Roku Channel, Jellyfin, Prime Video, Disney+, Apple TV, Crave, Paramount+, Tubi, Netflix) or provider:id")
 
 
+def detect_media_action(raw: str) -> str:
+    """Infer 'spotify', 'youtube', 'show', or 'app' from a URL, URI, shorthand, or app name."""
+    s = (raw or "").strip()
+    if not s:
+        return ""
+    low = s.lower()
+    if low.startswith("spotify:"):
+        return "spotify"
+    parsed = urllib.parse.urlparse(s)
+    host = (parsed.hostname or "").lower()
+    if host == "spotify.com" or host.endswith(".spotify.com"):
+        return "spotify"
+    if host in ("youtu.be", "www.youtu.be", "youtube.com") or host.endswith(".youtube.com"):
+        return "youtube"
+    if re.fullmatch(r"(?:PL|OL|RD|UU)[A-Za-z0-9_-]{8,62}", s):
+        return "youtube"
+    try:
+        parse_show_target(s)
+        return "show"
+    except ValueError:
+        return "app"
+
+
 def resolve_show_poster(query: str) -> dict | None:
     """Resolve show title and poster via public zero-auth TVMaze singlesearch API."""
     q = query.strip()
@@ -1687,14 +1710,16 @@ class TVHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.OK, {"ok": True, "presets": list_presets()}, head_only=head_only)
                 return
             if path == "/api/preview":
-                act = qs.get("action", [""])[0]
                 tgt = qs.get("target", [""])[0]
+                act = (qs.get("action", [""])[0] or "").strip().lower()
+                if not act or act == "auto":
+                    act = detect_media_action(tgt)
                 hint_name = qs.get("name", [""])[0]
                 meta = resolve_media_preview(act, tgt, hint_name=hint_name)
                 if not meta:
                     self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Preview unavailable"}, head_only=head_only)
                     return
-                self._send_json(HTTPStatus.OK, {"ok": True, "preview": meta}, head_only=head_only)
+                self._send_json(HTTPStatus.OK, {"ok": True, "preview": meta, "detected_action": act}, head_only=head_only)
                 return
             if m_icon := re.fullmatch(r"/api/app-icon/([^/]+)", path):
                 try:
@@ -1766,6 +1791,17 @@ class TVHandler(BaseHTTPRequestHandler):
                 raise ValueError("mode must be up, down, mute, or set")
         record_event("remote:volume", msg, category="remote", method="POST", path="/api/volume", duration_ms=round((time.monotonic() - t0) * 1000), details={"mode": mode, "value": val if isinstance(val, (int, float, str)) else None})
         return {"ok": True, "message": msg}
+
+    def _post_play(self, body: dict) -> dict:
+        target = str(body.get("target", "")).strip()
+        if not target:
+            raise ValueError("Enter a URL, URI, or app name to play")
+        action = str(body.get("action", "")).strip().lower()
+        if not action or action == "auto":
+            action = detect_media_action(target)
+        if action not in VALID_PRESET_ACTIONS:
+            raise ValueError("Media type must be spotify, youtube, show, or app")
+        return self._post_media(action, body)
 
     def _post_media(self, action: str, body: dict) -> dict:
         t0 = time.monotonic()
@@ -1909,12 +1945,14 @@ class TVHandler(BaseHTTPRequestHandler):
 
     def _post_preset(self, body: dict) -> dict:
         t0 = time.monotonic()
-        action = str(body.get("action", "")).strip().lower()
-        if action not in VALID_PRESET_ACTIONS:
-            raise ValueError("Preset type must be spotify, youtube, show, or app")
         target = str(body.get("target", "")).strip()
         if not target:
             raise ValueError("Enter a URL, URI, or app ID")
+        action = str(body.get("action", "")).strip().lower()
+        if not action or action == "auto":
+            action = detect_media_action(target)
+        if action not in VALID_PRESET_ACTIONS:
+            raise ValueError("Preset type must be spotify, youtube, show, or app")
         show_info = None
         if action == "spotify":
             target = parse_spotify_target(target)
@@ -1972,6 +2010,7 @@ class TVHandler(BaseHTTPRequestHandler):
                 "/api/key": self._post_key,
                 "/api/type": self._post_type,
                 "/api/volume": self._post_volume,
+                "/api/play": self._post_play,
                 "/api/app": lambda b: self._post_media("app", b),
                 "/api/show": lambda b: self._post_media("show", b),
                 "/api/spotify": lambda b: self._post_media("spotify", b),
