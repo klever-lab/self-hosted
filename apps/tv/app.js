@@ -3,7 +3,7 @@
 
   const IS_MAC = /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
   const ALT_LABEL = IS_MAC ? "⌥" : "Alt";
-  const TABS = ["remote", "media", "alarms", "timers"];
+  const TABS = ["remote", "media", "alarms", "timers", "logs"];
 
   let state = null;
   let activeTab = "remote";
@@ -270,13 +270,13 @@
     const input = container.querySelector(".custom-dropdown-input");
     const menu = container.querySelector(".dropdown-menu");
     const hidden = $(key);
-    const emptyRow = menu.querySelector(".dropdown-empty");
-    const options = Array.from(menu.querySelectorAll(".dropdown-item"));
     let committedValue = hidden.value;
     let committedLabel = input.value;
-    let activeIdx = options.findIndex((o) => o.dataset.value === committedValue);
+    let activeIdx = -1;
 
-    const visibleOptions = () => options.filter((o) => !o.hidden);
+    const getOptions = () => Array.from(menu.querySelectorAll(".dropdown-item"));
+    const getEmptyRow = () => menu.querySelector(".dropdown-empty");
+    const visibleOptions = () => getOptions().filter((o) => !o.hidden);
 
     function setOpen(open) {
       menu.classList.toggle("open", open);
@@ -285,6 +285,7 @@
     }
 
     function highlight(idx) {
+      const options = getOptions();
       const vis = visibleOptions();
       options.forEach((o) => o.classList.remove("active"));
       if (!vis.length) {
@@ -300,6 +301,7 @@
     }
 
     function commit(opt) {
+      const options = getOptions();
       const changed = hidden.value !== opt.dataset.value;
       committedValue = opt.dataset.value;
       committedLabel = opt.textContent.trim();
@@ -311,48 +313,75 @@
         o.setAttribute("aria-selected", String(sel));
         o.hidden = false;
       });
-      emptyRow.hidden = true;
+      const emptyRow = getEmptyRow();
+      if (emptyRow) emptyRow.hidden = true;
       setOpen(false);
       if (changed) hidden.dispatchEvent(new Event("change", { bubbles: true }));
     }
 
     comboboxSetters.set(key, (val) => {
-      const opt = options.find((o) => o.dataset.value === val);
+      const opt = getOptions().find((o) => o.dataset.value === val);
       if (opt) commit(opt);
     });
 
+    container._syncComboOptions = (val, fallbackLabel = "") => {
+      const options = getOptions();
+      const opt = options.find((o) => o.dataset.value === val);
+      if (opt) {
+        committedValue = opt.dataset.value;
+        committedLabel = opt.textContent.trim();
+        hidden.value = committedValue;
+        input.value = committedLabel;
+        options.forEach((o) => {
+          const sel = o === opt;
+          o.classList.toggle("selected", sel);
+          o.setAttribute("aria-selected", String(sel));
+        });
+      } else {
+        committedValue = val || "";
+        committedLabel = fallbackLabel;
+        hidden.value = committedValue;
+        input.value = committedLabel;
+      }
+    };
+
     function restore() {
       input.value = committedLabel;
-      options.forEach((o) => { o.hidden = false; });
-      emptyRow.hidden = true;
+      getOptions().forEach((o) => { o.hidden = false; });
+      const emptyRow = getEmptyRow();
+      if (emptyRow) emptyRow.hidden = true;
       setOpen(false);
     }
 
     function filter() {
       const q = input.value.trim().toLowerCase();
       let count = 0;
-      options.forEach((o) => {
+      getOptions().forEach((o) => {
         const match = !q || o.textContent.trim().toLowerCase().includes(q);
         o.hidden = !match;
         if (match) count += 1;
       });
-      emptyRow.hidden = count > 0;
+      const emptyRow = getEmptyRow();
+      if (emptyRow) emptyRow.hidden = count > 0;
       $("sr-status").textContent = count ? `${count} options available` : "No matching options";
       setOpen(true);
       highlight(0);
     }
 
     input.addEventListener("focus", () => {
+      const options = getOptions();
       options.forEach((o) => { o.hidden = false; });
-      emptyRow.hidden = true;
+      const emptyRow = getEmptyRow();
+      if (emptyRow) emptyRow.hidden = true;
       setOpen(true);
       const selIdx = options.findIndex((o) => o.dataset.value === committedValue);
       highlight(selIdx >= 0 ? selIdx : 0);
     });
     input.addEventListener("click", () => {
       if (!menu.classList.contains("open")) {
-        options.forEach((o) => { o.hidden = false; });
-        emptyRow.hidden = true;
+        getOptions().forEach((o) => { o.hidden = false; });
+        const emptyRow = getEmptyRow();
+        if (emptyRow) emptyRow.hidden = true;
         setOpen(true);
       }
     });
@@ -573,17 +602,68 @@
   $("tm-action").addEventListener("change", syncTimerControls);
   syncTimerControls();
 
-  /* ---- Dynamic Multi-Source Alarm Builder ---- */
+  /* ---- Preset-Linked Multi-Source Alarm Builder ---- */
   const MAX_ALARM_SOURCES = 12;
-  const ALARM_SOURCE_OPTIONS = [
-    ["spotify", "Spotify"],
-    ["youtube", "YouTube"],
-    ["show", "TV Show / Movie"],
-    ["app", "App / Input"],
-    ["on", "Power On"],
-    ["off", "Power Off"],
-  ];
   let sourceRowSeq = 0;
+  let lastAlarmPresetSig = "";
+
+  function getSavedPresets() {
+    return state && Array.isArray(state.presets) ? state.presets : [];
+  }
+
+  function formatPresetOptionLabel(p) {
+    return `${p.name} · ${formatSourceKind(p.action, p.kind)}`;
+  }
+
+  function findPresetForSource(src, presets) {
+    if (!src || !presets.length) return null;
+    if (src.preset_slug) {
+      const bySlug = presets.find((p) => p.slug === src.preset_slug);
+      if (bySlug) return bySlug;
+    }
+    if (src.action) {
+      return presets.find((p) => p.action === src.action && (p.target || "") === (src.target || "")) || null;
+    }
+    return null;
+  }
+
+  function populatePresetMenu(menu, comboKey, presets, selectedVal, legacySrc) {
+    menu.replaceChildren();
+    let chosenLabel = "";
+    presets.forEach((p) => {
+      const li = document.createElement("li");
+      const sel = p.slug === selectedVal;
+      li.className = sel ? "dropdown-item selected" : "dropdown-item";
+      li.id = `${comboKey}-opt-${p.slug}`;
+      li.setAttribute("role", "option");
+      li.dataset.value = p.slug;
+      li.setAttribute("aria-selected", String(sel));
+      const lbl = formatPresetOptionLabel(p);
+      li.textContent = lbl;
+      if (sel) chosenLabel = lbl;
+      menu.appendChild(li);
+    });
+    if (legacySrc) {
+      const li = document.createElement("li");
+      const sel = selectedVal === "__legacy__";
+      li.className = sel ? "dropdown-item selected" : "dropdown-item";
+      li.id = `${comboKey}-opt-legacy`;
+      li.setAttribute("role", "option");
+      li.dataset.value = "__legacy__";
+      li.setAttribute("aria-selected", String(sel));
+      const baseName = legacySrc.preset_name || legacySrc.title || legacySrc.target || formatSourceKind(legacySrc.action, legacySrc.kind);
+      const lbl = `${baseName} · saved source`;
+      li.textContent = lbl;
+      if (sel) chosenLabel = lbl;
+      menu.appendChild(li);
+    }
+    const ddEmpty = document.createElement("li");
+    ddEmpty.className = "dropdown-empty";
+    ddEmpty.hidden = true;
+    ddEmpty.textContent = "No matching presets";
+    menu.appendChild(ddEmpty);
+    return chosenLabel;
+  }
 
   function setSourcesError(msg) {
     const err = $("al-sources-err");
@@ -591,27 +671,78 @@
     err.hidden = !msg;
   }
 
+  function showAlarmNoPresetsState() {
+    const container = $("al-sources");
+    container.replaceChildren();
+    const wrap = document.createElement("div");
+    wrap.className = "empty-state alarm-empty-presets";
+    const msg = document.createElement("span");
+    msg.textContent = "Save media in Media & Presets first, then add it to an alarm here. ";
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "btn btn-secondary";
+    btn.textContent = "Open Media & Presets";
+    btn.addEventListener("click", () => selectTab("media", true));
+    wrap.append(msg, btn);
+    container.appendChild(wrap);
+    $("al-source-mode-wrap").hidden = true;
+    $("btn-add-source").disabled = true;
+  }
+
   function syncAlarmSourceChrome() {
     const cards = Array.from($("al-sources").querySelectorAll(".source-card"));
     const multi = cards.length > 1;
+    const hasPresets = getSavedPresets().length > 0;
     $("al-source-mode-wrap").hidden = !multi;
-    $("btn-add-source").disabled = cards.length >= MAX_ALARM_SOURCES;
+    $("btn-add-source").disabled = !hasPresets || cards.length >= MAX_ALARM_SOURCES;
     cards.forEach((card, idx) => {
-      card.querySelector(".source-index").textContent = `Source ${String(idx + 1).padStart(2, "0")}`;
+      card.querySelector(".source-index").textContent = `Preset ${String(idx + 1).padStart(2, "0")}`;
       card.querySelector(".source-remove-btn").hidden = !multi;
     });
   }
 
-  function addAlarmSourceRow(initial = {}, focusNew = false) {
+  function addAlarmSourceRow(initial = null, focusNew = false) {
     const container = $("al-sources");
     if (container.querySelectorAll(".source-card").length >= MAX_ALARM_SOURCES) return;
+    const emptyEl = container.querySelector(".alarm-empty-presets");
+    if (emptyEl) emptyEl.remove();
+
+    const presets = getSavedPresets();
+    const hasInitialSpec = Boolean(initial && (initial.preset_slug || initial.action));
+    const matchedPreset = hasInitialSpec ? findPresetForSource(initial, presets) : null;
+    let legacySrc = null;
+    let initVal = "";
+
+    if (matchedPreset) {
+      initVal = matchedPreset.slug;
+    } else if (hasInitialSpec) {
+      initVal = "__legacy__";
+      legacySrc = {
+        action: initial.action,
+        target: initial.target || "",
+        shuffle: Boolean(initial.shuffle),
+        preset_name: initial.preset_name || "",
+        title: initial.title || "",
+        author: initial.author || "",
+        thumbnail: initial.thumbnail || "",
+        kind: initial.kind || "",
+      };
+    } else if (presets.length) {
+      const used = new Set(Array.from(container.querySelectorAll(".source-preset-val")).map((el) => el.value));
+      const picked = presets.find((p) => !used.has(p.slug)) || presets[0];
+      initVal = picked.slug;
+    } else {
+      showAlarmNoPresetsState();
+      return;
+    }
+
     const seq = ++sourceRowSeq;
-    const initAction = initial.action || "spotify";
-    const initLabel = (ALARM_SOURCE_OPTIONS.find(([v]) => v === initAction) || ALARM_SOURCE_OPTIONS[0])[1];
-    const comboKey = `al-src-${seq}-action`;
+    const comboKey = `al-src-${seq}-preset`;
 
     const card = document.createElement("div");
     card.className = "source-card";
+    card._legacySource = legacySrc;
+    card._comboKey = comboKey;
 
     const header = document.createElement("div");
     header.className = "source-card-header";
@@ -623,86 +754,49 @@
     rmBtn.textContent = "Remove";
     header.append(idxLabel, rmBtn);
 
-    const row = document.createElement("div");
-    row.className = "form-row";
-
-    // Action combobox (Design Guide Section 2)
-    const actGroup = document.createElement("div");
-    actGroup.className = "form-group";
-    const actLbl = document.createElement("label");
-    actLbl.className = "form-label";
-    actLbl.htmlFor = `${comboKey}-input`;
-    actLbl.textContent = "Action";
+    const presetGroup = document.createElement("div");
+    presetGroup.className = "form-group";
+    const presetLbl = document.createElement("label");
+    presetLbl.className = "form-label";
+    presetLbl.htmlFor = `${comboKey}-input`;
+    presetLbl.textContent = "Saved preset";
     const dd = document.createElement("div");
     dd.className = "dropdown-container";
     dd.dataset.combobox = comboKey;
-    dd.dataset.initial = initAction;
+    dd.dataset.initial = initVal;
     const ddField = document.createElement("div");
     ddField.className = "dropdown-field";
     const ddInput = document.createElement("input");
     ddInput.id = `${comboKey}-input`;
     ddInput.className = "custom-dropdown-input";
     ddInput.type = "text";
+    ddInput.placeholder = "Select a saved preset…";
     ddInput.setAttribute("role", "combobox");
     ddInput.setAttribute("aria-autocomplete", "list");
     ddInput.setAttribute("aria-haspopup", "listbox");
     ddInput.setAttribute("aria-expanded", "false");
     ddInput.setAttribute("aria-controls", `${comboKey}-list`);
-    ddInput.value = initLabel;
     ddField.append(ddInput, svgIcon("chevron-down", "icon chevron"));
 
     const ddMenu = document.createElement("ul");
     ddMenu.id = `${comboKey}-list`;
     ddMenu.className = "dropdown-menu";
     ddMenu.setAttribute("role", "listbox");
-    ddMenu.setAttribute("aria-label", "Source action");
-    ALARM_SOURCE_OPTIONS.forEach(([val, lbl]) => {
-      const li = document.createElement("li");
-      const sel = val === initAction;
-      li.className = sel ? "dropdown-item selected" : "dropdown-item";
-      li.id = `${comboKey}-opt-${val}`;
-      li.setAttribute("role", "option");
-      li.dataset.value = val;
-      li.setAttribute("aria-selected", String(sel));
-      li.textContent = lbl;
-      ddMenu.appendChild(li);
-    });
-    const ddEmpty = document.createElement("li");
-    ddEmpty.className = "dropdown-empty";
-    ddEmpty.hidden = true;
-    ddEmpty.textContent = "No matching options";
-    ddMenu.appendChild(ddEmpty);
+    ddMenu.setAttribute("aria-label", "Saved preset");
+    ddInput.value = populatePresetMenu(ddMenu, comboKey, presets, initVal, legacySrc);
 
     const ddHidden = document.createElement("input");
     ddHidden.type = "hidden";
     ddHidden.id = comboKey;
-    ddHidden.className = "source-action-val";
-    ddHidden.value = initAction;
+    ddHidden.className = "source-preset-val";
+    ddHidden.value = initVal;
     dd.append(ddField, ddMenu, ddHidden);
-    actGroup.append(actLbl, dd);
+    presetGroup.append(presetLbl, dd);
 
-    // Target input
-    const tgtGroup = document.createElement("div");
-    tgtGroup.className = "form-group";
-    const tgtLbl = document.createElement("label");
-    tgtLbl.className = "form-label";
-    tgtLbl.htmlFor = `al-src-${seq}-target`;
-    tgtLbl.textContent = "Target URL / URI / App";
-    const tgtInput = document.createElement("input");
-    tgtInput.id = `al-src-${seq}-target`;
-    tgtInput.className = "input-field mono source-target-val";
-    tgtInput.type = "text";
-    tgtInput.value = initial.target || "";
-    tgtGroup.append(tgtLbl, tgtInput);
-
-    row.append(actGroup, tgtGroup);
-
-    // Live preview strip
     const previewEl = document.createElement("div");
     previewEl.className = "media-preview";
     previewEl.hidden = true;
 
-    // Per-source playlist shuffle switch (Design Guide Section 4)
     const shRow = document.createElement("label");
     shRow.className = "control-row";
     const shCb = document.createElement("input");
@@ -710,7 +804,8 @@
     shCb.type = "checkbox";
     shCb.className = "switch-input source-shuffle-val";
     shCb.setAttribute("role", "switch");
-    shCb.checked = Boolean(initial.shuffle);
+    const initSource = matchedPreset || legacySrc;
+    shCb.checked = hasInitialSpec ? Boolean(initial.shuffle) : Boolean(initSource && initSource.shuffle);
     const shTrack = document.createElement("span");
     shTrack.className = "switch-track";
     const shThumb = document.createElement("span");
@@ -720,49 +815,90 @@
     shLbl.textContent = "Shuffle playlist";
     shRow.append(shCb, shTrack, shLbl);
 
-    card.append(header, row, previewEl, shRow);
+    card.append(header, presetGroup, previewEl, shRow);
     container.appendChild(card);
     initCombobox(dd);
 
-    const triggerPreview = bindLivePreview(() => ddHidden.value, tgtInput, previewEl);
-
-    function syncCardFields() {
-      const act = ddHidden.value;
-      const needsTarget = act !== "on" && act !== "off";
-      const isMedia = act === "spotify" || act === "youtube";
-      tgtGroup.hidden = !needsTarget;
-      shRow.hidden = !isMedia;
-      tgtInput.placeholder =
-        act === "spotify" ? "https://open.spotify.com/playlist/..."
-        : act === "youtube" ? "https://www.youtube.com/playlist?list=..."
-        : act === "show" ? "Prime, Jellyfin, Disney+, Apple TV, or Netflix URL"
-        : "hdmi1, jellyfin, or app ID";
-      tgtInput.classList.remove("is-invalid");
-      setSourcesError("");
-      triggerPreview();
+    function selectedItemData() {
+      const val = ddHidden.value;
+      if (val === "__legacy__" && card._legacySource) return card._legacySource;
+      return getSavedPresets().find((p) => p.slug === val) || null;
     }
 
-    ddHidden.addEventListener("change", syncCardFields);
-    tgtInput.addEventListener("input", () => {
-      tgtInput.classList.remove("is-invalid");
+    function syncCardFromSelection(resetShuffle = false) {
+      const item = selectedItemData();
+      const act = item ? item.action : "";
+      shRow.hidden = act !== "spotify" && act !== "youtube";
+      if (resetShuffle && item) shCb.checked = Boolean(item.shuffle);
+      if (item && (item.title || item.thumbnail)) {
+        renderLivePreview(previewEl, {
+          title: item.title || item.name,
+          author: item.author || item.target || "",
+          thumbnail: item.thumbnail || "",
+          provider: item.action,
+          kind: item.kind || "",
+        });
+      } else if (item && item.target) {
+        renderLivePreview(previewEl, {
+          title: item.name || item.target,
+          author: item.target,
+          thumbnail: "",
+          provider: item.action,
+          kind: item.kind || "",
+        });
+      } else {
+        renderLivePreview(previewEl, null);
+      }
+      ddInput.classList.remove("is-invalid");
       setSourcesError("");
-    });
+    }
+
+    card._refreshPresets = (latestPresets) => {
+      let cur = ddHidden.value;
+      if (cur !== "__legacy__" && !latestPresets.some((p) => p.slug === cur)) {
+        cur = latestPresets[0] ? latestPresets[0].slug : "";
+      }
+      const lbl = populatePresetMenu(ddMenu, comboKey, latestPresets, cur, card._legacySource);
+      dd._syncComboOptions?.(cur, lbl);
+      syncCardFromSelection(false);
+    };
+
+    ddHidden.addEventListener("change", () => syncCardFromSelection(true));
     rmBtn.addEventListener("click", () => {
       card.remove();
       setSourcesError("");
       syncAlarmSourceChrome();
     });
 
-    syncCardFields();
+    syncCardFromSelection(false);
     syncAlarmSourceChrome();
-    if (focusNew) tgtInput.focus();
+    if (focusNew) ddInput.focus();
+  }
+
+  function syncAlarmPresetOptions(presets) {
+    const sig = presets.map((p) => [p.slug, p.name, p.action, p.kind || "", p.thumbnail || "", p.title || ""].join("\x1f")).join("\x1e");
+    const container = $("al-sources");
+    const cards = Array.from(container.querySelectorAll(".source-card"));
+    if (sig === lastAlarmPresetSig && (cards.length > 0 || container.querySelector(".alarm-empty-presets"))) {
+      return;
+    }
+    lastAlarmPresetSig = sig;
+    if (!presets.length && !cards.some((c) => c._legacySource)) {
+      showAlarmNoPresetsState();
+      return;
+    }
+    if (presets.length && !cards.length) {
+      addAlarmSourceRow(null, false);
+      return;
+    }
+    cards.forEach((card) => card._refreshPresets?.(presets));
+    syncAlarmSourceChrome();
   }
 
   $("btn-add-source").addEventListener("click", () => {
-    addAlarmSourceRow({ action: "spotify", target: "", shuffle: false }, true);
+    addAlarmSourceRow(null, true);
   });
 
-  const DEFAULT_ALARM_SOURCE = { action: "spotify", target: "spotify:playlist:032dDV9gW2AntcpPfOAoaS", shuffle: false };
   const DEFAULT_CUSTOM_DAYS = new Set(["Mon", "Wed", "Fri"]);
 
   function setCustomDayCheckboxes(daysSet) {
@@ -795,7 +931,7 @@
 
     const sources = Array.isArray(alarm.sources) && alarm.sources.length
       ? alarm.sources
-      : [{ action: alarm.action || "spotify", target: alarm.target || "", shuffle: Boolean(alarm.shuffle) }];
+      : [{ action: alarm.action || "spotify", target: alarm.target || "", shuffle: Boolean(alarm.shuffle), preset_slug: alarm.preset_slug || "", preset_name: alarm.preset_name || "" }];
     $("al-sources").replaceChildren();
     sources.forEach((src) => addAlarmSourceRow(src, false));
     setComboboxValue("al-source-mode", alarm.source_mode || "shuffle");
@@ -821,13 +957,12 @@
     setCustomDayCheckboxes(DEFAULT_CUSTOM_DAYS);
     setComboboxValue("al-source-mode", "shuffle");
     $("al-sources").replaceChildren();
-    addAlarmSourceRow(DEFAULT_ALARM_SOURCE, false);
+    if (getSavedPresets().length) addAlarmSourceRow(null, false);
+    else showAlarmNoPresetsState();
     if (state) render(state);
   }
 
   $("btn-alarm-cancel").addEventListener("click", exitAlarmEditMode);
-
-  addAlarmSourceRow(DEFAULT_ALARM_SOURCE, false);
 
   /* ---- Volume Slider (Design Guide Section 4) ---- */
   const volSlider = $("vol-slider");
@@ -891,6 +1026,7 @@
     });
     tabViewport.classList.remove("is-sliding", "is-settling");
     tabViewport.style.height = "";
+    if (name === "logs") fetchLogs(false);
   }
 
   tabBtns.forEach((btn, idx) => {
@@ -1022,6 +1158,7 @@
     { id: "dest-media", label: "02 Media & Presets", keys: [ALT_LABEL, "2"], ariaKey: "Alt+2", run: () => selectTab("media", true) },
     { id: "dest-alarms", label: "03 Alarms", keys: [ALT_LABEL, "3"], ariaKey: "Alt+3", run: () => selectTab("alarms", true) },
     { id: "dest-timers", label: "04 Timers", keys: [ALT_LABEL, "4"], ariaKey: "Alt+4", run: () => selectTab("timers", true) },
+    { id: "dest-logs", label: "05 Logs", keys: [ALT_LABEL, "5"], ariaKey: "Alt+5", run: () => selectTab("logs", true) },
   ];
 
   function currentSpotlightItems() {
@@ -1157,7 +1294,7 @@
     else if (e.altKey && e.shiftKey && e.key.toLowerCase() === "o") { e.preventDefault(); api("/api/power", { action: "on" }); }
     else if (e.altKey && e.shiftKey && e.key.toLowerCase() === "x") { e.preventDefault(); api("/api/power", { action: "off" }); }
     else if (e.altKey && e.shiftKey && e.key.toLowerCase() === "c") { e.preventDefault(); api("/api/app", { target: "hdmi1" }); }
-    else if (e.altKey && !e.shiftKey && ["1", "2", "3", "4"].includes(e.key)) { e.preventDefault(); selectTab(TABS[Number(e.key) - 1], true); }
+    else if (e.altKey && !e.shiftKey && ["1", "2", "3", "4", "5"].includes(e.key)) { e.preventDefault(); selectTab(TABS[Number(e.key) - 1], true); }
   });
 
   /* ---- Delegated Control Actions (Zero Inline Handlers!) ---- */
@@ -1621,21 +1758,38 @@
     if (!name) { setFieldError("al-name", "al-name-err", "Enter an alarm name"); $("al-name").focus(); return; }
     if (!timeVal) { setFieldError("al-time", "al-time-err", "Choose an alarm time"); $("al-time").focus(); return; }
     const cards = Array.from($("al-sources").querySelectorAll(".source-card"));
-    if (!cards.length) { setSourcesError("Add at least one alarm source"); return; }
+    if (!cards.length) {
+      setSourcesError("Save media in Media & Presets first, then select a preset source");
+      return;
+    }
+    const presets = getSavedPresets();
     const sources = [];
     for (let i = 0; i < cards.length; i++) {
       const card = cards[i];
-      const action = card.querySelector(".source-action-val").value;
-      const tgtEl = card.querySelector(".source-target-val");
-      const target = (action === "on" || action === "off") ? "" : tgtEl.value.trim();
-      const shuffle = (action === "spotify" || action === "youtube") ? card.querySelector(".source-shuffle-val").checked : false;
-      if (action === "app" && !target) {
-        tgtEl.classList.add("is-invalid");
-        setSourcesError(`Source ${i + 1}: enter a TV app ID or name`);
-        tgtEl.focus();
+      const slug = card.querySelector(".source-preset-val").value;
+      const preset = presets.find((p) => p.slug === slug);
+      if (preset) {
+        const shuffle = (preset.action === "spotify" || preset.action === "youtube")
+          ? card.querySelector(".source-shuffle-val").checked
+          : false;
+        sources.push({
+          preset_slug: preset.slug,
+          preset_name: preset.name,
+          action: preset.action,
+          target: preset.target || "",
+          shuffle,
+        });
+      } else if (slug === "__legacy__" && card._legacySource) {
+        const leg = card._legacySource;
+        const shuffle = (leg.action === "spotify" || leg.action === "youtube")
+          ? card.querySelector(".source-shuffle-val").checked
+          : false;
+        sources.push({ action: leg.action, target: leg.target || "", shuffle });
+      } else {
+        setSourcesError(`Source ${i + 1}: select a saved preset`);
+        card.querySelector(".custom-dropdown-input")?.focus();
         return;
       }
-      sources.push({ action, target, shuffle });
     }
     setSourcesError("");
     let days = $("al-days").value;
@@ -1684,6 +1838,172 @@
     );
   });
 
+  /* ---- In-Depth Logs Tab ---- */
+  let logsData = { logs: [], total: 0, counts: {} };
+  let logCategory = "all";
+  let logErrorsOnly = false;
+  let logQuery = "";
+  let lastLogMarker = "";
+  const openLogIds = new Set();
+
+  function formatLogDetails(details) {
+    if (!details || typeof details !== "object") return [];
+    return Object.entries(details).filter(([, v]) => v !== null && v !== undefined && v !== "");
+  }
+
+  function renderLogsView() {
+    const tbody = $("logs-tbody");
+    const summaryEl = $("logs-summary");
+    if (!tbody || !summaryEl) return;
+
+    const allLogs = Array.isArray(logsData.logs) ? logsData.logs : [];
+    const counts = logsData.counts || {};
+    $("log-cat-filters").querySelectorAll("[data-log-cat]").forEach((chip) => {
+      const cat = chip.dataset.logCat;
+      chip.setAttribute("aria-pressed", String(cat === logCategory));
+      const base = cat === "all" ? "All" : cat === "ecp" ? "ECP" : cat.charAt(0).toUpperCase() + cat.slice(1);
+      const cnt = counts[cat];
+      chip.textContent = typeof cnt === "number" ? `${base} (${cnt})` : base;
+    });
+
+    const q = logQuery.trim().toLowerCase();
+    const filtered = allLogs.filter((ev) => {
+      if (logCategory !== "all" && ev.category !== logCategory) return false;
+      if (logErrorsOnly && ev.ok && ev.level !== "error") return false;
+      if (q) {
+        const hay = `${ev.source || ""} ${ev.message || ""} ${ev.method || ""} ${ev.path || ""} ${JSON.stringify(ev.details || {})}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+
+    const errCount = typeof counts.error === "number" ? counts.error : allLogs.filter((e) => !e.ok).length;
+    summaryEl.textContent = `Showing ${filtered.length} of ${logsData.total || allLogs.length} entries` + (errCount ? ` · ${errCount} error${errCount === 1 ? "" : "s"}` : "");
+
+    tbody.replaceChildren();
+    if (!filtered.length) {
+      const tr = document.createElement("tr");
+      const td = document.createElement("td");
+      td.colSpan = 5;
+      td.className = "empty-state";
+      td.textContent = allLogs.length ? "No logs match the current filter." : "No log entries recorded yet.";
+      tr.appendChild(td);
+      tbody.appendChild(tr);
+      return;
+    }
+
+    for (const ev of filtered) {
+      const tr = document.createElement("tr");
+
+      const tdTime = document.createElement("td");
+      tdTime.className = "record-mono";
+      const t = document.createElement("time");
+      t.dateTime = ev.time || "";
+      t.title = ev.time || "";
+      const datePart = (ev.time || "").slice(5, 10);
+      const timePart = (ev.time || "").slice(11, 19);
+      t.textContent = datePart ? `${datePart} ${timePart}` : timePart || "—";
+      tdTime.appendChild(t);
+
+      const tdLevel = document.createElement("td");
+      const lvlBadge = document.createElement("span");
+      const lvl = !ev.ok || ev.level === "error" ? "error" : (ev.level || "info");
+      lvlBadge.className = "badge " + (lvl === "error" ? "badge-danger" : lvl === "warn" ? "badge-caution" : "badge-good");
+      lvlBadge.textContent = lvl === "error" ? "ERR" : lvl === "warn" ? "WARN" : "OK";
+      tdLevel.appendChild(lvlBadge);
+
+      const tdSrc = document.createElement("td");
+      tdSrc.className = "record-mono";
+      tdSrc.textContent = ev.source || "system";
+      if (ev.category) {
+        const catSub = document.createElement("div");
+        catSub.className = "log-sub";
+        catSub.textContent = ev.category;
+        tdSrc.appendChild(catSub);
+      }
+
+      const tdMsg = document.createElement("td");
+      const msgDiv = document.createElement("div");
+      msgDiv.textContent = ev.message || "";
+      if (!ev.ok) msgDiv.className = "log-msg-error";
+      tdMsg.appendChild(msgDiv);
+
+      if (ev.method || ev.path) {
+        const sub = document.createElement("div");
+        sub.className = "log-sub";
+        sub.textContent = `${ev.method || ""} ${ev.path || ""}`.trim();
+        tdMsg.appendChild(sub);
+      }
+
+      const pairs = formatLogDetails(ev.details);
+      if (pairs.length) {
+        const det = document.createElement("details");
+        det.className = "log-details";
+        const logId = ev.id || `${ev.time}:${ev.source}`;
+        if (openLogIds.has(logId)) det.open = true;
+        det.addEventListener("toggle", () => {
+          if (det.open) openLogIds.add(logId);
+          else openLogIds.delete(logId);
+        });
+        const sum = document.createElement("summary");
+        sum.textContent = `Details (${pairs.length})`;
+        const dl = document.createElement("dl");
+        dl.className = "log-kv";
+        for (const [k, v] of pairs) {
+          const dt = document.createElement("dt");
+          dt.textContent = k;
+          const dd = document.createElement("dd");
+          dd.textContent = String(v);
+          dl.append(dt, dd);
+        }
+        det.append(sum, dl);
+        tdMsg.appendChild(det);
+      }
+
+      const tdDur = document.createElement("td");
+      tdDur.className = "num record-mono";
+      tdDur.textContent = typeof ev.duration_ms === "number" ? `${ev.duration_ms}ms` : "—";
+
+      tr.append(tdTime, tdLevel, tdSrc, tdMsg, tdDur);
+      tbody.appendChild(tr);
+    }
+  }
+
+  async function fetchLogs(notifyOnError = false) {
+    try {
+      const r = await fetch("/api/logs?limit=250", { headers: { Accept: "application/json" } });
+      const data = await r.json();
+      if (!r.ok || !data.ok) throw new Error(data.error || `HTTP ${r.status}`);
+      logsData = data;
+      renderLogsView();
+    } catch (err) {
+      if (notifyOnError) showToast(err.message || "Failed loading logs", "danger");
+    }
+  }
+
+  $("log-search").addEventListener("input", (e) => {
+    logQuery = e.target.value;
+    renderLogsView();
+  });
+  $("log-errors-only").addEventListener("change", (e) => {
+    logErrorsOnly = Boolean(e.target.checked);
+    renderLogsView();
+  });
+  $("log-cat-filters").addEventListener("click", (e) => {
+    const chip = e.target.closest("[data-log-cat]");
+    if (!chip) return;
+    logCategory = chip.dataset.logCat || "all";
+    renderLogsView();
+  });
+  $("btn-logs-refresh").addEventListener("click", () => {
+    withButtonLoading($("btn-logs-refresh"), "Refreshing…", () => fetchLogs(true));
+  });
+  $("btn-logs-clear").addEventListener("click", () => {
+    withButtonLoading($("btn-logs-clear"), "Clearing…", () =>
+      api("/api/logs", null, "DELETE").then(() => fetchLogs(true))
+    );
+  });
+
   /* ---- Safe DOM Rendering (Zero innerHTML with Untrusted Data) ---- */
   function render(s) {
     state = s;
@@ -1694,7 +2014,9 @@
       const pm = s.tv.power_mode || "Unknown";
       badge.textContent = pm;
       badge.className = "badge " + (pm === "PowerOn" ? "badge-good" : "badge-caution");
-      $("metric-app").textContent = (s.tv.active_app && s.tv.active_app.name) || "Home";
+      const appName = (s.tv.active_app && s.tv.active_app.name) || "Home";
+      $("metric-app").textContent = appName;
+      $("metric-app").title = appName;
       const pl = s.tv.player || {};
       $("metric-player").textContent = (pl.state === "play" || pl.state === "pause")
         ? `${pl.state} ${fmtDuration((pl.position_ms || 0) / 1000)}`
@@ -1703,6 +2025,7 @@
       badge.textContent = "Unreachable";
       badge.className = "badge badge-danger";
       $("metric-app").textContent = "—";
+      $("metric-app").title = "TV offline";
       $("metric-player").textContent = "Offline";
     }
 
@@ -1712,6 +2035,9 @@
     $("metric-scheduled").textContent = `${alarms.filter((a) => a.enabled).length} / ${timers.length}`;
     $("alarm-count").textContent = alarms.length ? `(${alarms.length})` : "";
     $("timer-count").textContent = timers.length ? `(${timers.length})` : "";
+    $("log-count").textContent = s.log_count ? `(${s.log_count})` : "";
+
+    syncAlarmPresetOptions(presets);
 
     // Installed Apps
     const appsList = $("apps-list");
@@ -1967,36 +2293,12 @@
       }
     }
 
-    // Activity table
-    const tbody = $("events-tbody");
-    tbody.replaceChildren();
-    const events = (s.events || []).slice(0, 8);
-    if (!events.length) {
-      const tr = document.createElement("tr");
-      const td = document.createElement("td");
-      td.colSpan = 3;
-      td.className = "empty-state";
-      td.textContent = "No recent activity.";
-      tr.appendChild(td);
-      tbody.appendChild(tr);
-    } else {
-      for (const ev of events) {
-        const tr = document.createElement("tr");
-        const tdSrc = document.createElement("td");
-        tdSrc.className = "record-mono";
-        tdSrc.textContent = ev.source;
-        const tdMsg = document.createElement("td");
-        tdMsg.textContent = ev.message;
-        if (!ev.ok) tdMsg.style.color = "var(--danger)";
-        const tdTime = document.createElement("td");
-        tdTime.className = "num";
-        const t = document.createElement("time");
-        t.dateTime = ev.time;
-        t.textContent = (ev.time || "").slice(11, 19);
-        tdTime.appendChild(t);
-        tr.append(tdSrc, tdMsg, tdTime);
-        tbody.appendChild(tr);
-      }
+    // Logs sync (refresh full structured logs when marker changes while viewing Logs)
+    const topEv = (s.events && s.events[0]) || null;
+    const marker = `${s.log_count || 0}:${topEv ? (topEv.id || topEv.time) : ""}`;
+    if (marker !== lastLogMarker) {
+      lastLogMarker = marker;
+      if (activeTab === "logs") fetchLogs(false);
     }
   }
 

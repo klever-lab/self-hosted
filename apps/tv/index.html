@@ -54,7 +54,10 @@
       <h1 class="page-title" id="tv-name">Hisense Roku TV</h1>
       <span id="power-badge" class="badge badge-nominal">Connecting</span>
     </div>
-    <div class="page-meta-row">
+    <div class="page-meta-row" aria-label="TV status">
+      <span class="meta-tag meta-status" title="Active app"><span class="meta-k">App</span><span class="meta-v meta-app" id="metric-app">—</span></span>
+      <span class="meta-tag meta-status" title="Playback state"><span class="meta-k">Play</span><span class="meta-v" id="metric-player">—</span></span>
+      <span class="meta-tag meta-status" title="Enabled alarms / active timers"><span class="meta-k">Sched</span><span class="meta-v" id="metric-scheduled">0 / 0</span></span>
       <button type="button" class="meta-tag meta-tag-copy" id="copy-tv-ip" data-copy="172.16.24.109" aria-label="Copy TV IP address 172.16.24.109" title="Copy TV IP address 172.16.24.109">172.16.24.109</button>
       <span class="meta-tag" id="server-clock">--:--:--</span>
       <button type="button" id="btn-refresh" class="btn-icon" aria-label="Refresh status" title="Refresh status">
@@ -63,27 +66,13 @@
     </div>
   </header>
 
-  <section aria-label="TV status overview" class="metrics-grid">
-    <div class="metric-item">
-      <span class="metric-label">ACTIVE APP</span>
-      <span class="metric-value" id="metric-app">—</span>
-    </div>
-    <div class="metric-item">
-      <span class="metric-label">PLAYBACK</span>
-      <span class="metric-value" id="metric-player">—</span>
-    </div>
-    <div class="metric-item">
-      <span class="metric-label">SCHEDULED</span>
-      <span class="metric-value" id="metric-scheduled">0 / 0</span>
-    </div>
-  </section>
-
   <div class="tab-group" id="tv-tabs">
     <div class="tab-nav" role="tablist" aria-label="TV Control Sections">
       <button type="button" class="tab-btn" role="tab" id="tab-btn-remote" aria-controls="panel-remote" aria-selected="true" tabindex="0" data-tab="remote">Remote</button>
       <button type="button" class="tab-btn" role="tab" id="tab-btn-media" aria-controls="panel-media" aria-selected="false" tabindex="-1" data-tab="media">Media &amp; Presets</button>
       <button type="button" class="tab-btn" role="tab" id="tab-btn-alarms" aria-controls="panel-alarms" aria-selected="false" tabindex="-1" data-tab="alarms">Alarms <span class="tab-count" id="alarm-count"></span></button>
       <button type="button" class="tab-btn" role="tab" id="tab-btn-timers" aria-controls="panel-timers" aria-selected="false" tabindex="-1" data-tab="timers">Timers <span class="tab-count" id="timer-count"></span></button>
+      <button type="button" class="tab-btn" role="tab" id="tab-btn-logs" aria-controls="panel-logs" aria-selected="false" tabindex="-1" data-tab="logs">Logs <span class="tab-count" id="log-count"></span></button>
     </div>
 
     <div class="tab-viewport" id="tab-viewport">
@@ -253,14 +242,9 @@
                 <button type="submit" class="btn btn-secondary">Play YouTube</button>
               </div>
             </form>
-          </div>
 
-          <div class="panel-block">
-            <h2 class="block-heading"><span class="ord">02</span>Saved Presets</h2>
-            <div id="presets-list" class="record-list"></div>
-
-            <form id="form-preset" class="form-stack" novalidate>
-              <h3 class="block-heading sub-heading" id="pr-form-title">Add Preset</h3>
+            <form id="form-preset" class="form-stack preset-form-section" novalidate>
+              <h2 class="block-heading"><span class="ord">02</span><span id="pr-form-title">Add Preset</span></h2>
               <div class="form-row">
                 <div class="form-group">
                   <label class="form-label" for="pr-name">Name</label>
@@ -316,6 +300,11 @@
                 </div>
               </div>
             </form>
+          </div>
+
+          <div class="panel-block">
+            <h2 class="block-heading"><span class="ord">03</span>Saved Presets</h2>
+            <div id="presets-list" class="record-list presets-scroll"></div>
           </div>
         </div>
       </section>
@@ -425,10 +414,10 @@
 
               <div class="form-group">
                 <div class="row-wrap row-between">
-                  <span class="form-label">Sources</span>
+                  <span class="form-label">Preset sources</span>
                   <button type="button" id="btn-add-source" class="btn btn-secondary">
                     <svg class="icon icon-sm" aria-hidden="true" focusable="false"><use href="#lucide-plus"></use></svg>
-                    Add source
+                    Add preset
                   </button>
                 </div>
                 <div id="al-sources" class="sources-stack"></div>
@@ -465,21 +454,6 @@
               <button type="button" class="btn btn-secondary" data-sleep="2h">Off in 2h</button>
             </div>
             <div id="timers-list" class="record-list"></div>
-
-            <h2 class="block-heading mt-8"><span class="ord">03</span>Recent Activity</h2>
-            <div class="table-wrap">
-              <table class="data-table">
-                <caption class="sr-only">Recent TV controller activity</caption>
-                <thead>
-                  <tr>
-                    <th scope="col">Source</th>
-                    <th scope="col">Event</th>
-                    <th scope="col" class="num">Time</th>
-                  </tr>
-                </thead>
-                <tbody id="events-tbody"></tbody>
-              </table>
-            </div>
           </div>
 
           <div class="panel-block">
@@ -538,6 +512,56 @@
                 <button type="submit" class="btn btn-primary">Start Timer</button>
               </div>
             </form>
+          </div>
+        </div>
+      </section>
+
+      <!-- 05 LOGS -->
+      <section class="tab-panel" role="tabpanel" id="panel-logs" aria-labelledby="tab-btn-logs" hidden>
+        <div class="panel-block">
+          <h2 class="block-heading"><span class="ord">01</span>System &amp; TV Logs</h2>
+          <div class="logs-toolbar">
+            <div class="logs-search">
+              <label class="sr-only" for="log-search">Search logs</label>
+              <input id="log-search" class="input-field mono" type="search" placeholder="Filter message, source, path, or target..." />
+            </div>
+            <div class="row-wrap">
+              <label class="control-row">
+                <input id="log-errors-only" type="checkbox" class="switch-input" role="switch" />
+                <span class="switch-track"><span class="switch-thumb"></span></span>
+                <span>Errors only</span>
+              </label>
+              <button type="button" id="btn-logs-refresh" class="btn btn-secondary">Refresh</button>
+              <button type="button" id="btn-logs-clear" class="btn btn-danger">Clear logs</button>
+            </div>
+          </div>
+          <div class="logs-filters" id="log-cat-filters" role="group" aria-label="Log category filters">
+            <button type="button" class="filter-chip" data-log-cat="all" aria-pressed="true">All</button>
+            <button type="button" class="filter-chip" data-log-cat="remote" aria-pressed="false">Remote</button>
+            <button type="button" class="filter-chip" data-log-cat="media" aria-pressed="false">Media</button>
+            <button type="button" class="filter-chip" data-log-cat="preset" aria-pressed="false">Preset</button>
+            <button type="button" class="filter-chip" data-log-cat="alarm" aria-pressed="false">Alarm</button>
+            <button type="button" class="filter-chip" data-log-cat="timer" aria-pressed="false">Timer</button>
+            <button type="button" class="filter-chip" data-log-cat="ecp" aria-pressed="false">ECP</button>
+            <button type="button" class="filter-chip" data-log-cat="system" aria-pressed="false">System</button>
+          </div>
+          <div id="logs-summary" class="record-mono"></div>
+          <div class="logs-scroll">
+            <div class="table-wrap">
+              <table class="data-table logs-table">
+                <caption class="sr-only">TV controller structured activity logs</caption>
+                <thead>
+                  <tr>
+                    <th scope="col">Time</th>
+                    <th scope="col">Level</th>
+                    <th scope="col">Source</th>
+                    <th scope="col">Event</th>
+                    <th scope="col" class="num">Duration</th>
+                  </tr>
+                </thead>
+                <tbody id="logs-tbody"></tbody>
+              </table>
+            </div>
           </div>
         </div>
       </section>

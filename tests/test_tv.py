@@ -552,3 +552,97 @@ class TVServerHTTPAndCLITests(unittest.TestCase):
         self.assertIn('sleep', out)
         rc, _ = run(['timer', 'cancel', 'sleep'])
         self.assertEqual(rc, 0)
+
+    def test_preset_linked_alarm_sources_and_patch(self):
+        st_pr, _, pr_body = self.raw_request(
+            'POST',
+            '/api/presets',
+            json.dumps({
+                'name': 'Wake Mix',
+                'action': 'spotify',
+                'target': 'https://open.spotify.com/playlist/032dDV9gW2AntcpPfOAoaS',
+                'shuffle': True,
+            }).encode('utf-8'),
+            headers={'Content-Type': 'application/json'},
+        )
+        self.assertEqual(st_pr, 200, pr_body)
+        preset_slug = json.loads(pr_body)['preset']['slug']
+
+        st_al, _, al_body = self.raw_request(
+            'POST',
+            '/api/alarms',
+            json.dumps({
+                'name': 'Preset Linked Wake',
+                'time': '07:45',
+                'days': 'weekdays',
+                'sources': [{'preset_slug': preset_slug, 'shuffle': True}],
+            }).encode('utf-8'),
+            headers={'Content-Type': 'application/json'},
+        )
+        self.assertEqual(st_al, 200, al_body)
+        created = json.loads(al_body)['alarm']
+        self.assertEqual(created['sources'][0]['preset_slug'], preset_slug)
+        self.assertEqual(created['sources'][0]['preset_name'], 'Wake Mix')
+        self.assertEqual(created['sources'][0]['action'], 'spotify')
+        self.assertEqual(created['sources'][0]['target'], 'spotify:playlist:032dDV9gW2AntcpPfOAoaS')
+
+        st_patch, _, patch_body = self.raw_request(
+            'PATCH',
+            f'/api/alarms/{created["slug"]}',
+            json.dumps({
+                'sources': [{'preset_slug': preset_slug, 'shuffle': False}],
+                'volume': 18,
+            }).encode('utf-8'),
+            headers={'Content-Type': 'application/json'},
+        )
+        self.assertEqual(st_patch, 200, patch_body)
+        patched = json.loads(patch_body)['alarm']
+        self.assertEqual(patched['sources'][0]['preset_slug'], preset_slug)
+        self.assertFalse(patched['sources'][0]['shuffle'])
+        self.assertEqual(patched['volume'], 18)
+
+    def test_logs_endpoint_filtering_and_clear_csrf(self):
+        status, _, body = self.raw_request(
+            'POST',
+            '/api/power',
+            b'{"action":"on"}',
+            headers={'Content-Type': 'application/json'},
+        )
+        self.assertEqual(status, 200, body)
+        status, _, err_body = self.raw_request(
+            'POST',
+            '/api/power',
+            b'{"action":"bogus"}',
+            headers={'Content-Type': 'application/json'},
+        )
+        self.assertEqual(status, 400, err_body)
+
+        st_all, _, raw_logs = self.raw_request('GET', '/api/logs?limit=50')
+        self.assertEqual(st_all, 200, raw_logs)
+        logs_payload = json.loads(raw_logs)
+        self.assertGreaterEqual(logs_payload['total'], 2)
+        self.assertIn('remote', logs_payload['counts'])
+        remote_hits = [e for e in logs_payload['logs'] if e['source'] == 'remote:power']
+        self.assertTrue(remote_hits)
+        self.assertIsInstance(remote_hits[0]['duration_ms'], int)
+        self.assertEqual(remote_hits[0]['details'].get('action'), 'on')
+
+        st_err, _, raw_errs = self.raw_request('GET', '/api/logs?level=error&q=action')
+        self.assertEqual(st_err, 200, raw_errs)
+        err_logs = json.loads(raw_errs)['logs']
+        self.assertTrue(err_logs)
+        self.assertTrue(all(not e['ok'] for e in err_logs))
+
+        st_csrf, _, _ = self.raw_request(
+            'DELETE',
+            '/api/logs',
+            headers={'Sec-Fetch-Site': 'cross-site'},
+        )
+        self.assertEqual(st_csrf, 403)
+
+        st_del, _, raw_del = self.raw_request('DELETE', '/api/logs')
+        self.assertEqual(st_del, 200, raw_del)
+        _, _, after_del = self.raw_request('GET', '/api/logs')
+        after_payload = json.loads(after_del)
+        self.assertEqual(after_payload['total'], 1)
+        self.assertEqual(after_payload['logs'][0]['message'], 'Cleared logs')

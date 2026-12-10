@@ -48,6 +48,8 @@ MAX_ALARMS = 50
 MAX_TIMERS = 25
 MAX_PRESETS = 50
 MAX_SOURCES_PER_ALARM = 12
+MAX_EVENTS = 250
+VALID_LOG_CATEGORIES = ("remote", "media", "preset", "alarm", "timer", "ecp", "system")
 
 CSP_HEADER = (
     "default-src 'none'; "
@@ -141,6 +143,7 @@ CACHED_APPS: list[dict] = []
 CACHED_APPS_AT: float = 0.0
 FAILED_META_CACHE: dict[str, float] = {}
 APP_ICON_CACHE: dict[str, tuple[float, str, bytes]] = {}
+_LAST_TV_REACHABLE: bool | None = None
 
 
 def now_local() -> dt.datetime:
@@ -176,16 +179,90 @@ def save_json(path: Path, data) -> None:
     tmp.replace(path)
 
 
-def record_event(source: str, message: str, ok: bool = True) -> None:
+def _infer_category(source: str) -> str:
+    s = str(source or "").lower()
+    if s.startswith(("alarm", "test:")):
+        return "alarm"
+    if s.startswith("timer"):
+        return "timer"
+    if s.startswith("preset"):
+        return "preset"
+    if s.startswith("ecp"):
+        return "ecp"
+    if s in ("remote", "power", "key", "type", "volume") or s.startswith("remote:"):
+        return "remote"
+    if s in ("spotify", "youtube", "show", "app", "on", "off"):
+        return "media"
+    return "system"
+
+
+def _sanitize_details(details: dict | None) -> dict | None:
+    if not isinstance(details, dict) or not details:
+        return None
+    out: dict = {}
+    for k, v in list(details.items())[:16]:
+        ks = str(k).strip()[:40]
+        if not ks:
+            continue
+        if isinstance(v, (bool, int, float)):
+            out[ks] = v
+        elif isinstance(v, str) and v != "":
+            out[ks] = v[:240]
+    return out or None
+
+
+def _normalize_event_entry(ev: dict) -> dict:
+    ok = bool(ev.get("ok", True))
+    src = str(ev.get("source", "") or "system")
+    cat = str(ev.get("category") or _infer_category(src))
+    lvl = str(ev.get("level") or ("info" if ok else "error"))
+    dur = ev.get("duration_ms")
+    return {
+        "id": str(ev.get("id") or f"{ev.get('time', '')}:{src}"),
+        "time": str(ev.get("time", "")),
+        "level": lvl,
+        "category": cat,
+        "source": src,
+        "message": str(ev.get("message", "")),
+        "ok": ok,
+        "method": str(ev.get("method", "")),
+        "path": str(ev.get("path", "")),
+        "duration_ms": int(dur) if isinstance(dur, (int, float)) else None,
+        "details": _sanitize_details(ev.get("details")),
+    }
+
+
+def record_event(
+    source: str,
+    message: str,
+    ok: bool = True,
+    *,
+    level: str | None = None,
+    category: str = "",
+    method: str = "",
+    path: str = "",
+    duration_ms: int | None = None,
+    details: dict | None = None,
+) -> None:
+    cat = category or _infer_category(source)
+    lvl = "error" if not ok else (level or "info")
+    entry = {
+        "id": f"{int(time.time() * 1000):x}-{random.randrange(0xFFFF):04x}",
+        "time": now_local().isoformat(timespec="seconds"),
+        "level": lvl,
+        "category": cat,
+        "source": source,
+        "message": message,
+        "ok": bool(ok),
+        "method": method,
+        "path": path,
+        "duration_ms": duration_ms,
+        "details": _sanitize_details(details),
+    }
     with STATE_LOCK:
         events = load_json(EVENTS_FILE, [])
-        events.insert(0, {
-            "time": now_local().isoformat(timespec="seconds"),
-            "source": source,
-            "message": message,
-            "ok": ok,
-        })
-        save_json(EVENTS_FILE, events[:30])
+        events.insert(0, entry)
+        save_json(EVENTS_FILE, events[:MAX_EVENTS])
 
 
 def clean_name(raw: str, *, default: str = "") -> str:
@@ -207,6 +284,7 @@ def slugify(name: str) -> str:
 
 
 def ecp_request(method: str, path: str, timeout: float = 5.0) -> bytes:
+    t0 = time.monotonic()
     conn = http.client.HTTPConnection(PROXY_HOST, PROXY_PORT, timeout=timeout)
     try:
         headers = {"Host": TV_HOST_HEADER}
@@ -218,6 +296,19 @@ def ecp_request(method: str, path: str, timeout: float = 5.0) -> bytes:
         if resp.status >= 400:
             raise RuntimeError(f"Roku ECP {method} {path} returned HTTP {resp.status}")
         return body
+    except (OSError, RuntimeError, http.client.HTTPException) as exc:
+        if method == "POST":
+            record_event(
+                f"ecp:{method}",
+                str(exc),
+                ok=False,
+                category="ecp",
+                method=method,
+                path=path,
+                duration_ms=round((time.monotonic() - t0) * 1000),
+                details={"error": str(exc)},
+            )
+        raise
     finally:
         conn.close()
 
@@ -272,21 +363,42 @@ def get_apps(force: bool = False) -> list[dict]:
 
 
 def get_tv_status() -> dict:
+    global _LAST_TV_REACHABLE
     try:
         info = get_device_info()
         active = get_active_app()
         player = get_media_player()
+        name = info.get("user-device-name") or info.get("friendly-device-name") or "Roku TV"
+        pm = info.get("power-mode", "Unknown")
+        if _LAST_TV_REACHABLE is False:
+            record_event(
+                "ecp:tv",
+                f"TV reachable ({pm})",
+                ok=True,
+                category="ecp",
+                details={"name": name, "power_mode": pm},
+            )
+        _LAST_TV_REACHABLE = True
         return {
             "reachable": True,
-            "name": info.get("user-device-name") or info.get("friendly-device-name") or "Roku TV",
+            "name": name,
             "model": info.get("model-name", ""),
             "software": info.get("software-version", ""),
-            "power_mode": info.get("power-mode", "Unknown"),
+            "power_mode": pm,
             "uptime_s": int(info.get("uptime", "0") or 0),
             "active_app": active,
             "player": player,
         }
     except (OSError, RuntimeError, ET.ParseError, ValueError) as exc:
+        if _LAST_TV_REACHABLE is True:
+            record_event(
+                "ecp:tv",
+                f"TV unreachable: {exc}",
+                ok=False,
+                category="ecp",
+                details={"error": str(exc)},
+            )
+        _LAST_TV_REACHABLE = False
         return {"reachable": False, "error": str(exc)}
 
 
@@ -845,13 +957,27 @@ def execute_action(
         raise ValueError(f"Unknown action: {action}")
 
 
-def normalize_source(raw: dict) -> dict:
+def normalize_source(raw: dict, presets: dict | None = None) -> dict:
     if not isinstance(raw, dict):
         raise ValueError("Each source must be an object")
+    raw_pslug = str(raw.get("preset_slug", "") or "").strip()
+    preset_slug = slugify(raw_pslug) if raw_pslug else ""
+    preset_name = str(raw.get("preset_name", "") or "").strip()
     action = str(raw.get("action", "")).strip().lower()
+    target = str(raw.get("target", "")).strip()
+    if preset_slug:
+        preset = (presets or {}).get(preset_slug)
+        if preset is None and (not action or (action not in ("on", "off") and not target)):
+            raise ValueError(f"Preset not found: {preset_slug}")
+        if preset is not None:
+            if not action:
+                action = str(preset.get("action", "")).strip().lower()
+            if not target:
+                target = str(preset.get("target", "")).strip()
+            if not preset_name:
+                preset_name = str(preset.get("name", "")).strip()
     if action not in VALID_ALARM_ACTIONS:
         raise ValueError(f"Invalid source action: {action!r}")
-    target = str(raw.get("target", "")).strip()
     if action == "spotify" and target:
         target = parse_spotify_target(target)
     elif action == "youtube" and target:
@@ -861,22 +987,29 @@ def normalize_source(raw: dict) -> dict:
     elif action == "app" and not target:
         raise ValueError("App source requires a target app ID or name")
     shuffle = bool(raw.get("shuffle", False)) if action in ("spotify", "youtube") else False
-    return attach_meta({"action": action, "target": target, "shuffle": shuffle})
+    src: dict = {"action": action, "target": target, "shuffle": shuffle}
+    if preset_slug:
+        src["preset_slug"] = preset_slug
+    if preset_name:
+        src["preset_name"] = clean_name(preset_name[:MAX_NAME_LEN])
+    return attach_meta(src)
 
 
-def normalize_alarm_sources(body: dict) -> list[dict]:
+def normalize_alarm_sources(body: dict, presets: dict | None = None) -> list[dict]:
     if "sources" in body and body["sources"] is not None:
         raw_list = body["sources"]
         if not isinstance(raw_list, list) or not raw_list:
             raise ValueError("Provide at least one alarm source")
         if len(raw_list) > MAX_SOURCES_PER_ALARM:
             raise ValueError(f"At most {MAX_SOURCES_PER_ALARM} sources per alarm")
-        return [normalize_source(item) for item in raw_list]
+        return [normalize_source(item, presets=presets) for item in raw_list]
     return [normalize_source({
         "action": body.get("action", ""),
         "target": body.get("target", ""),
         "shuffle": body.get("shuffle", False),
-    })]
+        "preset_slug": body.get("preset_slug", ""),
+        "preset_name": body.get("preset_name", ""),
+    }, presets=presets)]
 
 
 def hydrate_alarm(alarm: dict) -> dict:
@@ -1086,6 +1219,7 @@ def list_presets() -> list[dict]:
 
 
 def fire_alarm_record(slug: str, source_label: str, *, verify: bool = True) -> str:
+    t0 = time.monotonic()
     with STATE_LOCK:
         alarms = load_json(ALARMS_FILE, {})
         raw = alarms.get(slug)
@@ -1096,15 +1230,36 @@ def fire_alarm_record(slug: str, source_label: str, *, verify: bool = True) -> s
         last_item = str(last_items.get(str(idx), ""))
         volume = raw.get("volume")
         total_sources = len(hydrate_alarm(raw)["sources"])
+        mode = raw.get("source_mode", "shuffle")
 
-    msg, picked = execute_action(
-        chosen["action"],
-        chosen.get("target", ""),
-        volume=volume,
-        verify=verify,
-        shuffle=bool(chosen.get("shuffle", False)),
-        last_item=last_item,
-    )
+    try:
+        msg, picked = execute_action(
+            chosen["action"],
+            chosen.get("target", ""),
+            volume=volume,
+            verify=verify,
+            shuffle=bool(chosen.get("shuffle", False)),
+            last_item=last_item,
+        )
+    except Exception as exc:
+        record_event(
+            source_label,
+            f"Failed: {exc}",
+            ok=False,
+            category="alarm",
+            duration_ms=round((time.monotonic() - t0) * 1000),
+            details={
+                "alarm": slug,
+                "source_index": idx + 1,
+                "total_sources": total_sources,
+                "preset": chosen.get("preset_name") or chosen.get("preset_slug") or "",
+                "action": chosen.get("action", ""),
+                "target": chosen.get("target", ""),
+                "error": str(exc),
+            },
+        )
+        raise
+
     prefix = f"[source {idx + 1}/{total_sources}] " if total_sources > 1 else ""
     full_msg = prefix + msg
 
@@ -1118,7 +1273,22 @@ def fire_alarm_record(slug: str, source_label: str, *, verify: bool = True) -> s
                 alarms[slug]["last_items"] = items
             save_json(ALARMS_FILE, alarms)
 
-    record_event(source_label, full_msg, ok=True)
+    record_event(
+        source_label,
+        full_msg,
+        ok=True,
+        category="alarm",
+        duration_ms=round((time.monotonic() - t0) * 1000),
+        details={
+            "alarm": slug,
+            "source": f"{idx + 1}/{total_sources} ({mode})",
+            "preset": chosen.get("preset_name") or chosen.get("preset_slug") or "",
+            "action": chosen.get("action", ""),
+            "target": chosen.get("target", ""),
+            "picked_id": picked,
+            "volume": volume,
+        },
+    )
     return full_msg
 
 
@@ -1126,24 +1296,50 @@ def run_background_alarm(slug: str, name: str) -> None:
     def _worker():
         try:
             fire_alarm_record(slug, f"alarm:{name}", verify=True)
-        except Exception as exc:
-            record_event(f"alarm:{name}", f"Failed: {exc}", ok=False)
+        except Exception:
+            pass
     threading.Thread(target=_worker, daemon=True).start()
 
 
 def run_background_timer(timer: dict) -> None:
     def _worker():
+        t0 = time.monotonic()
         try:
-            msg, _ = execute_action(
+            msg, picked = execute_action(
                 timer["action"],
                 timer.get("target", ""),
                 volume=timer.get("volume"),
                 verify=True,
                 shuffle=bool(timer.get("shuffle", False)),
             )
-            record_event(f"timer:{timer['name']}", msg, ok=True)
+            record_event(
+                f"timer:{timer['name']}",
+                msg,
+                ok=True,
+                category="timer",
+                duration_ms=round((time.monotonic() - t0) * 1000),
+                details={
+                    "timer": timer.get("slug", ""),
+                    "action": timer.get("action", ""),
+                    "target": timer.get("target", ""),
+                    "picked_id": picked,
+                    "volume": timer.get("volume"),
+                },
+            )
         except Exception as exc:
-            record_event(f"timer:{timer['name']}", f"Failed: {exc}", ok=False)
+            record_event(
+                f"timer:{timer['name']}",
+                f"Failed: {exc}",
+                ok=False,
+                category="timer",
+                duration_ms=round((time.monotonic() - t0) * 1000),
+                details={
+                    "timer": timer.get("slug", ""),
+                    "action": timer.get("action", ""),
+                    "target": timer.get("target", ""),
+                    "error": str(exc),
+                },
+            )
     threading.Thread(target=_worker, daemon=True).start()
 
 
@@ -1268,7 +1464,8 @@ class TVHandler(BaseHTTPRequestHandler):
                     except (OSError, RuntimeError, ET.ParseError):
                         apps = CACHED_APPS
                 with STATE_LOCK:
-                    events = load_json(EVENTS_FILE, [])[:15]
+                    raw_events = load_json(EVENTS_FILE, [])
+                events = [_normalize_event_entry(ev) for ev in raw_events[:50]]
                 self._send_json(HTTPStatus.OK, {
                     "ok": True,
                     "time": now_local().strftime("%Y-%m-%d %H:%M:%S %Z"),
@@ -1279,6 +1476,42 @@ class TVHandler(BaseHTTPRequestHandler):
                     "timers": list_timers(),
                     "presets": list_presets(),
                     "events": events,
+                    "log_count": len(raw_events),
+                }, head_only=head_only)
+                return
+            if path == "/api/logs":
+                with STATE_LOCK:
+                    all_logs = [_normalize_event_entry(ev) for ev in load_json(EVENTS_FILE, [])]
+                counts = {"all": len(all_logs), "error": sum(1 for ev in all_logs if not ev["ok"])}
+                for cat in VALID_LOG_CATEGORIES:
+                    counts[cat] = sum(1 for ev in all_logs if ev["category"] == cat)
+                cat_f = (qs.get("category", [""])[0] or "").strip().lower()
+                lvl_f = (qs.get("level", [""])[0] or "").strip().lower()
+                q_f = (qs.get("q", [""])[0] or "").strip().lower()
+                try:
+                    limit = max(1, min(MAX_EVENTS, int(qs.get("limit", [str(MAX_EVENTS)])[0])))
+                except ValueError:
+                    limit = MAX_EVENTS
+                filtered = all_logs
+                if cat_f and cat_f != "all":
+                    filtered = [ev for ev in filtered if ev["category"] == cat_f]
+                if lvl_f == "error":
+                    filtered = [ev for ev in filtered if not ev["ok"] or ev["level"] == "error"]
+                elif lvl_f and lvl_f != "all":
+                    filtered = [ev for ev in filtered if ev["level"] == lvl_f]
+                if q_f:
+                    filtered = [
+                        ev for ev in filtered
+                        if q_f in ev["source"].lower()
+                        or q_f in ev["message"].lower()
+                        or q_f in ev["path"].lower()
+                        or q_f in json.dumps(ev["details"] or {}).lower()
+                    ]
+                self._send_json(HTTPStatus.OK, {
+                    "ok": True,
+                    "logs": filtered[:limit],
+                    "total": len(all_logs),
+                    "counts": counts,
                 }, head_only=head_only)
                 return
             if path == "/api/apps":
@@ -1322,68 +1555,93 @@ class TVHandler(BaseHTTPRequestHandler):
         self._serve_get(head_only=True)
 
     def _post_power(self, body: dict) -> dict:
+        t0 = time.monotonic()
         act = str(body.get("action", "")).strip().lower()
         if act not in ("on", "off"):
             raise ValueError("action must be 'on' or 'off'")
         msg, _ = execute_action(act)
-        record_event("remote", msg)
+        record_event("remote:power", msg, category="remote", method="POST", path="/api/power", duration_ms=round((time.monotonic() - t0) * 1000), details={"action": act})
         return {"ok": True, "message": msg}
 
     def _post_key(self, body: dict) -> dict:
+        t0 = time.monotonic()
         key = str(body.get("key", ""))
         count = int(body.get("count", 1))
         with ECP_LOCK:
             sent = send_key(key, count=count)
-        return {"ok": True, "key": sent, "count": count, "message": f"Sent {sent}" + (f" x{count}" if count > 1 else "")}
+        msg = f"Sent {sent}" + (f" x{count}" if count > 1 else "")
+        record_event("remote:key", msg, category="remote", method="POST", path="/api/key", duration_ms=round((time.monotonic() - t0) * 1000), details={"key": sent, "count": count})
+        return {"ok": True, "key": sent, "count": count, "message": msg}
 
     def _post_type(self, body: dict) -> dict:
+        t0 = time.monotonic()
         text = str(body.get("text", ""))
         if not text:
             raise ValueError("Enter text to send to the TV")
         with ECP_LOCK:
             send_text(text)
-        return {"ok": True, "message": f"Typed: {text}"}
+        msg = f"Typed: {text}"
+        record_event("remote:type", msg, category="remote", method="POST", path="/api/type", duration_ms=round((time.monotonic() - t0) * 1000), details={"length": len(text), "preview": text[:60]})
+        return {"ok": True, "message": msg}
 
     def _post_volume(self, body: dict) -> dict:
+        t0 = time.monotonic()
         mode = str(body.get("mode", "")).strip().lower()
         val = body.get("value")
         with ECP_LOCK:
             if mode == "mute":
                 send_key("VolumeMute")
-                return {"ok": True, "message": "Toggled mute"}
-            if mode in ("up", "down"):
+                msg = "Toggled mute"
+            elif mode in ("up", "down"):
                 steps = max(1, min(int(val) if val is not None else 1, 50))
                 send_key("VolumeUp" if mode == "up" else "VolumeDown", count=steps)
-                return {"ok": True, "message": f"Volume {mode} x{steps}"}
-            if mode == "set":
+                msg = f"Volume {mode} x{steps}"
+            elif mode == "set":
                 if val is None or val == "":
                     raise ValueError("Volume level is required")
                 lvl = parse_volume(val)
                 set_volume_normalized(lvl)
-                return {"ok": True, "message": f"Volume set to {lvl}"}
-        raise ValueError("mode must be up, down, mute, or set")
+                msg = f"Volume set to {lvl}"
+            else:
+                raise ValueError("mode must be up, down, mute, or set")
+        record_event("remote:volume", msg, category="remote", method="POST", path="/api/volume", duration_ms=round((time.monotonic() - t0) * 1000), details={"mode": mode, "value": val if isinstance(val, (int, float, str)) else None})
+        return {"ok": True, "message": msg}
 
     def _post_media(self, action: str, body: dict) -> dict:
+        t0 = time.monotonic()
         target = str(body.get("target", "")).strip()
         if action == "app" and not target:
             raise ValueError("Select an app or input to launch")
-        msg, _ = execute_action(
+        vol = parse_optional_volume(body.get("volume"))
+        shuffle = bool(body.get("shuffle", False))
+        msg, picked = execute_action(
             action,
             target,
-            volume=parse_optional_volume(body.get("volume")),
+            volume=vol,
             verify=bool(body.get("verify")),
-            shuffle=bool(body.get("shuffle", False)),
+            shuffle=shuffle,
         )
-        record_event(action, msg)
+        record_event(
+            action,
+            msg,
+            category="media",
+            method="POST",
+            path=f"/api/{action}",
+            duration_ms=round((time.monotonic() - t0) * 1000),
+            details={"action": action, "target": target, "picked_id": picked, "volume": vol, "shuffle": shuffle},
+        )
         return {"ok": True, "message": msg}
 
     def _post_alarm(self, body: dict) -> dict:
+        t0 = time.monotonic()
         name = clean_name(str(body.get("name", "")))
         slug = slugify(name)
         hh, mm = parse_time_hhmm(str(body.get("time", "")))
         norm_time = f"{hh:02d}:{mm:02d}"
         norm_days, _ = normalize_days(str(body.get("days", "daily")))
-        sources = normalize_alarm_sources(body)
+        with STATE_LOCK:
+            presets = load_json(PRESETS_FILE, DEFAULT_PRESETS)
+        sources = normalize_alarm_sources(body, presets=presets)
         source_mode = str(body.get("source_mode", "shuffle")).strip().lower()
         if source_mode not in VALID_SOURCE_MODES:
             raise ValueError("source_mode must be 'shuffle' or 'sequence'")
@@ -1418,10 +1676,19 @@ class TVHandler(BaseHTTPRequestHandler):
         alarm["next_trigger"] = format_next_trigger(nxt, now)
         src_note = f", {len(sources)} sources ({source_mode})" if len(sources) > 1 else ""
         friendly_t = alarm["time_12h"]
-        record_event("alarm", f"Saved '{name}' ({norm_days} @ {friendly_t}{src_note})")
+        record_event(
+            "alarm",
+            f"Saved '{name}' ({norm_days} @ {friendly_t}{src_note})",
+            category="alarm",
+            method="POST",
+            path="/api/alarms",
+            duration_ms=round((time.monotonic() - t0) * 1000),
+            details={"slug": slug, "days": norm_days, "time": friendly_t, "sources": len(sources), "source_mode": source_mode, "volume": volume},
+        )
         return {"ok": True, "alarm": alarm, "message": f"Saved alarm '{name}' ({norm_days} @ {friendly_t}{src_note})"}
 
     def _post_timer(self, body: dict) -> dict:
+        t0 = time.monotonic()
         name = clean_name(str(body.get("name", "")), default="timer")
         slug = slugify(name)
         secs = parse_duration_seconds(str(body.get("duration", "")))
@@ -1453,7 +1720,15 @@ class TVHandler(BaseHTTPRequestHandler):
                 raise ValueError(f"Maximum of {MAX_TIMERS} timers reached")
             timers[slug] = timer
             save_json(TIMERS_FILE, timers)
-        record_event("timer", f"Set '{name}' -> {action} at {fire_dt.strftime('%H:%M:%S')}")
+        record_event(
+            "timer",
+            f"Set '{name}' -> {action} at {fire_dt.strftime('%H:%M:%S')}",
+            category="timer",
+            method="POST",
+            path="/api/timers",
+            duration_ms=round((time.monotonic() - t0) * 1000),
+            details={"slug": slug, "action": action, "target": target, "duration_s": secs, "volume": volume},
+        )
         return {"ok": True, "timer": timer, "message": f"Timer '{name}' set for {fire_dt.strftime('%H:%M:%S')} ({action})"}
 
     @staticmethod
@@ -1473,6 +1748,7 @@ class TVHandler(BaseHTTPRequestHandler):
         return clean_name(derived[:MAX_NAME_LEN])
 
     def _post_preset(self, body: dict) -> dict:
+        t0 = time.monotonic()
         action = str(body.get("action", "")).strip().lower()
         if action not in VALID_PRESET_ACTIONS:
             raise ValueError("Preset type must be spotify, youtube, show, or app")
@@ -1515,9 +1791,19 @@ class TVHandler(BaseHTTPRequestHandler):
                 raise ValueError(f"Maximum of {MAX_PRESETS} presets reached")
             presets[slug] = preset
             save_json(PRESETS_FILE, presets)
+        record_event(
+            f"preset:{name}",
+            f"Saved preset '{name}'",
+            category="preset",
+            method="POST",
+            path="/api/presets",
+            duration_ms=round((time.monotonic() - t0) * 1000),
+            details={"slug": slug, "action": action, "target": target, "favorite": preset["favorite"], "shuffle": preset["shuffle"], "volume": preset["volume"]},
+        )
         return {"ok": True, "preset": preset, "message": f"Saved preset '{name}'"}
 
     def do_POST(self) -> None:
+        t0 = time.monotonic()
         path = urllib.parse.urlsplit(self.path).path.rstrip("/")
         try:
             body = self._read_json()
@@ -1550,18 +1836,28 @@ class TVHandler(BaseHTTPRequestHandler):
                     p = load_json(PRESETS_FILE, DEFAULT_PRESETS).get(slug)
                 if not p:
                     raise ValueError(f"Preset not found: {slug}")
-                msg, _ = execute_action(
+                msg, picked = execute_action(
                     p["action"], p["target"], volume=p.get("volume"),
                     verify=False, shuffle=bool(p.get("shuffle", False)),
                 )
-                record_event(f"preset:{p['name']}", msg)
+                record_event(
+                    f"preset:{p['name']}",
+                    msg,
+                    category="preset",
+                    method="POST",
+                    path=path,
+                    duration_ms=round((time.monotonic() - t0) * 1000),
+                    details={"slug": slug, "action": p["action"], "target": p["target"], "picked_id": picked, "shuffle": bool(p.get("shuffle", False)), "volume": p.get("volume")},
+                )
                 self._send_json(HTTPStatus.OK, {"ok": True, "message": msg})
                 return
 
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Not found"})
         except PermissionError as exc:
+            record_event("http:POST", str(exc), ok=False, category="system", method="POST", path=path, duration_ms=round((time.monotonic() - t0) * 1000), details={"error": str(exc)})
             self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": str(exc)})
         except Exception as exc:
+            record_event("http:POST", str(exc), ok=False, category="system", method="POST", path=path, duration_ms=round((time.monotonic() - t0) * 1000), details={"error": str(exc)})
             self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
 
     def _patch_preset(self, old_slug: str, body: dict) -> dict:
@@ -1631,9 +1927,19 @@ class TVHandler(BaseHTTPRequestHandler):
                 attach_meta(p)
             save_json(PRESETS_FILE, presets)
         verb = ("Pinned" if p["favorite"] else "Unpinned") if set(body) == {"favorite"} else "Updated"
-        return {"ok": True, "preset": p, "message": f"{verb} preset '{p['name']}'"}
+        msg = f"{verb} preset '{p['name']}'"
+        record_event(
+            f"preset:{p['name']}",
+            msg,
+            category="preset",
+            method="PATCH",
+            path=f"/api/presets/{p['slug']}",
+            details={"slug": p["slug"], "action": p["action"], "target": p["target"], "favorite": p["favorite"], "shuffle": bool(p.get("shuffle", False)), "volume": p.get("volume")},
+        )
+        return {"ok": True, "preset": p, "message": msg}
 
     def do_PATCH(self) -> None:
+        t0 = time.monotonic()
         path = urllib.parse.urlsplit(self.path).path.rstrip("/")
         try:
             body = self._read_json()
@@ -1648,6 +1954,7 @@ class TVHandler(BaseHTTPRequestHandler):
             old_slug = slugify(urllib.parse.unquote(m_al.group(1)))
             with STATE_LOCK:
                 alarms = load_json(ALARMS_FILE, {})
+                presets = load_json(PRESETS_FILE, DEFAULT_PRESETS)
                 if old_slug not in alarms:
                     raise ValueError(f"Alarm not found: {old_slug}")
                 a = hydrate_alarm(alarms[old_slug])
@@ -1666,7 +1973,7 @@ class TVHandler(BaseHTTPRequestHandler):
                         raise ValueError("source_mode must be 'shuffle' or 'sequence'")
                     a["source_mode"] = mode
                 if "sources" in body:
-                    a["sources"] = normalize_alarm_sources(body)
+                    a["sources"] = normalize_alarm_sources(body, presets=presets)
                     a["action"] = a["sources"][0]["action"]
                     a["target"] = a["sources"][0]["target"]
                     a["shuffle"] = a["sources"][0]["shuffle"]
@@ -1716,22 +2023,40 @@ class TVHandler(BaseHTTPRequestHandler):
             now = now_local()
             a["time_12h"] = format_time_12h(a["time"])
             a["next_trigger"] = format_next_trigger(next_alarm_datetime(a, now), now)
+            record_event(
+                "alarm",
+                f"Updated alarm '{a['name']}'",
+                category="alarm",
+                method="PATCH",
+                path=path,
+                duration_ms=round((time.monotonic() - t0) * 1000),
+                details={"slug": a["slug"], "enabled": bool(a.get("enabled", True)), "days": a["days"], "time": a["time_12h"], "sources": len(a["sources"])},
+            )
             self._send_json(HTTPStatus.OK, {"ok": True, "alarm": a, "message": f"Updated alarm '{a['name']}'"})
         except PermissionError as exc:
+            record_event("http:PATCH", str(exc), ok=False, category="system", method="PATCH", path=path, duration_ms=round((time.monotonic() - t0) * 1000), details={"error": str(exc)})
             self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": str(exc)})
         except Exception as exc:
+            record_event("http:PATCH", str(exc), ok=False, category="system", method="PATCH", path=path, duration_ms=round((time.monotonic() - t0) * 1000), details={"error": str(exc)})
             self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
 
     def do_DELETE(self) -> None:
+        t0 = time.monotonic()
         path = urllib.parse.urlsplit(self.path).path.rstrip("/")
         try:
             check_csrf_headers(self.headers)
+            if path == "/api/logs":
+                with STATE_LOCK:
+                    save_json(EVENTS_FILE, [])
+                record_event("system", "Cleared logs", category="system", method="DELETE", path=path, duration_ms=round((time.monotonic() - t0) * 1000))
+                self._send_json(HTTPStatus.OK, {"ok": True, "message": "Cleared logs"})
+                return
             collections = (
-                (r"/api/alarms/([^/]+)", ALARMS_FILE, {}, "Alarm", "Removed alarm"),
-                (r"/api/timers/([^/]+)", TIMERS_FILE, {}, "Timer", "Cancelled timer"),
-                (r"/api/presets/([^/]+)", PRESETS_FILE, DEFAULT_PRESETS, "Preset", "Removed preset"),
+                (r"/api/alarms/([^/]+)", ALARMS_FILE, {}, "Alarm", "Removed alarm", "alarm"),
+                (r"/api/timers/([^/]+)", TIMERS_FILE, {}, "Timer", "Cancelled timer", "timer"),
+                (r"/api/presets/([^/]+)", PRESETS_FILE, DEFAULT_PRESETS, "Preset", "Removed preset", "preset"),
             )
-            for pattern, store, default, label, verb in collections:
+            for pattern, store, default, label, verb, cat in collections:
                 if match := re.fullmatch(pattern, path):
                     slug = slugify(urllib.parse.unquote(match.group(1)))
                     with STATE_LOCK:
@@ -1740,17 +2065,21 @@ class TVHandler(BaseHTTPRequestHandler):
                             raise ValueError(f"{label} not found: {slug}")
                         name = items.pop(slug)["name"]
                         save_json(store, items)
+                    record_event(cat, f"{verb} '{name}'", category=cat, method="DELETE", path=path, duration_ms=round((time.monotonic() - t0) * 1000), details={"slug": slug, "name": name})
                     self._send_json(HTTPStatus.OK, {"ok": True, "message": f"{verb} '{name}'"})
                     return
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Not found"})
         except PermissionError as exc:
+            record_event("http:DELETE", str(exc), ok=False, category="system", method="DELETE", path=path, duration_ms=round((time.monotonic() - t0) * 1000), details={"error": str(exc)})
             self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": str(exc)})
         except Exception as exc:
+            record_event("http:DELETE", str(exc), ok=False, category="system", method="DELETE", path=path, duration_ms=round((time.monotonic() - t0) * 1000), details={"error": str(exc)})
             self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
 
 
 def main() -> None:
     ensure_data_dir()
+    record_event("system", "TV controller started", category="system", details={"proxy": f"{PROXY_HOST}:{PROXY_PORT}", "port": LISTEN_PORT})
     threading.Thread(target=scheduler_loop, daemon=True).start()
     server = ThreadingHTTPServer((LISTEN_HOST, LISTEN_PORT), TVHandler)
 
