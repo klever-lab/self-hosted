@@ -277,6 +277,8 @@
     const getOptions = () => Array.from(menu.querySelectorAll(".dropdown-item"));
     const getEmptyRow = () => menu.querySelector(".dropdown-empty");
     const visibleOptions = () => getOptions().filter((o) => !o.hidden);
+    const optLabel = (opt) => (opt.dataset.label || opt.textContent).trim();
+    const optSearch = (opt) => (opt.dataset.search || opt.textContent).trim().toLowerCase();
 
     function setOpen(open) {
       menu.classList.toggle("open", open);
@@ -304,7 +306,7 @@
       const options = getOptions();
       const changed = hidden.value !== opt.dataset.value;
       committedValue = opt.dataset.value;
-      committedLabel = opt.textContent.trim();
+      committedLabel = optLabel(opt);
       hidden.value = committedValue;
       input.value = committedLabel;
       options.forEach((o) => {
@@ -329,7 +331,7 @@
       const opt = options.find((o) => o.dataset.value === val);
       if (opt) {
         committedValue = opt.dataset.value;
-        committedLabel = opt.textContent.trim();
+        committedLabel = optLabel(opt);
         hidden.value = committedValue;
         input.value = committedLabel;
         options.forEach((o) => {
@@ -357,7 +359,7 @@
       const q = input.value.trim().toLowerCase();
       let count = 0;
       getOptions().forEach((o) => {
-        const match = !q || o.textContent.trim().toLowerCase().includes(q);
+        const match = !q || optSearch(o).includes(q);
         o.hidden = !match;
         if (match) count += 1;
       });
@@ -437,7 +439,7 @@
   function formatSourceKind(action, kind = "") {
     if (action === "spotify") return kind ? `Spotify ${kind}` : "Spotify";
     if (action === "youtube") return kind ? `YouTube ${kind}` : "YouTube";
-    if (action === "show") return kind === "movie" ? "Movie" : "TV Show";
+    if (action === "show") return kind === "movie" ? "Movie" : kind === "live" ? "Live TV" : kind === "episode" ? "Episode" : "TV Show";
     if (action === "app") return "TV App";
     if (action === "on") return "Power On";
     if (action === "off") return "Power Off";
@@ -585,7 +587,7 @@
     $("pr-target").placeholder =
       act === "spotify" ? "spotify:playlist:..."
       : act === "youtube" ? "https://www.youtube.com/watch?v=..."
-      : act === "show" ? "Prime, Jellyfin, Disney+, Apple TV, Crave, Tubi, or Netflix URL"
+      : act === "show" ? "Prime, Roku Channel, Jellyfin, Disney+, Apple TV, Crave, Tubi, or Netflix URL"
       : "hdmi1, jellyfin, or app ID";
     if (act === "show") $("pr-favorite").checked = true;
     triggerPresetPreview(true);
@@ -627,34 +629,64 @@
     return null;
   }
 
+  function buildPresetOptionContent(li, name, cat, thumbUrl, author = "") {
+    li.dataset.label = name;
+    li.dataset.search = `${name} ${cat} ${author}`.trim().toLowerCase();
+    const emptyThumb = () => {
+      const span = document.createElement("span");
+      span.className = "preset-opt-thumb preset-opt-thumb-empty";
+      span.setAttribute("aria-hidden", "true");
+      return span;
+    };
+    if (thumbUrl) {
+      const img = document.createElement("img");
+      img.className = "preset-opt-thumb";
+      img.src = thumbUrl;
+      img.alt = "";
+      img.loading = "lazy";
+      img.decoding = "async";
+      img.referrerPolicy = "no-referrer";
+      img.addEventListener("error", () => img.replaceWith(emptyThumb()));
+      li.appendChild(img);
+    } else {
+      li.appendChild(emptyThumb());
+    }
+    const nameEl = document.createElement("span");
+    nameEl.className = "preset-opt-name";
+    nameEl.textContent = name;
+    const catEl = document.createElement("span");
+    catEl.className = "preset-opt-cat";
+    catEl.textContent = cat;
+    li.append(nameEl, catEl);
+  }
+
   function populatePresetMenu(menu, comboKey, presets, selectedVal, legacySrc) {
     menu.replaceChildren();
     let chosenLabel = "";
     presets.forEach((p) => {
       const li = document.createElement("li");
       const sel = p.slug === selectedVal;
-      li.className = sel ? "dropdown-item selected" : "dropdown-item";
+      li.className = sel ? "dropdown-item dropdown-item-preset selected" : "dropdown-item dropdown-item-preset";
       li.id = `${comboKey}-opt-${p.slug}`;
       li.setAttribute("role", "option");
       li.dataset.value = p.slug;
       li.setAttribute("aria-selected", String(sel));
-      const lbl = formatPresetOptionLabel(p);
-      li.textContent = lbl;
-      if (sel) chosenLabel = lbl;
+      const cat = formatSourceKind(p.action, p.kind);
+      buildPresetOptionContent(li, p.name, cat, p.thumbnail || "", p.author || "");
+      if (sel) chosenLabel = li.dataset.label;
       menu.appendChild(li);
     });
     if (legacySrc) {
       const li = document.createElement("li");
       const sel = selectedVal === "__legacy__";
-      li.className = sel ? "dropdown-item selected" : "dropdown-item";
+      li.className = sel ? "dropdown-item dropdown-item-preset selected" : "dropdown-item dropdown-item-preset";
       li.id = `${comboKey}-opt-legacy`;
       li.setAttribute("role", "option");
       li.dataset.value = "__legacy__";
       li.setAttribute("aria-selected", String(sel));
       const baseName = legacySrc.preset_name || legacySrc.title || legacySrc.target || formatSourceKind(legacySrc.action, legacySrc.kind);
-      const lbl = `${baseName} · saved source`;
-      li.textContent = lbl;
-      if (sel) chosenLabel = lbl;
+      buildPresetOptionContent(li, baseName, "Saved source", legacySrc.thumbnail || "", legacySrc.author || "");
+      if (sel) chosenLabel = li.dataset.label;
       menu.appendChild(li);
     }
     const ddEmpty = document.createElement("li");

@@ -79,7 +79,9 @@ body {
   background: var(--canvas);
   -webkit-font-smoothing: antialiased;
   min-width: 0;
-  min-height: 100vh;
+  min-height: 100dvh;
+  display: flex;
+  flex-direction: column;
 }
 
 button, input, textarea { font: inherit; color: inherit; }
@@ -170,10 +172,15 @@ kbd {
 
 /* Page Shell */
 .page {
+  flex: 1 0 auto;
+  width: 100%;
   max-width: 1080px;
   margin: 0 auto;
   padding: 32px 24px 40px;
   min-width: 0;
+}
+body:has(#favorites-shelf:not([hidden])) .page {
+  padding-bottom: 224px;
 }
 
 .page-header {
@@ -533,6 +540,43 @@ kbd {
 .dropdown-item.selected { color: var(--ink-strong); font-weight: 600; }
 .dropdown-item[hidden], .dropdown-empty[hidden] { display: none; }
 .dropdown-empty { min-height: 28px; padding: 3px 10px; color: var(--muted); font-size: 13.5px; }
+.dropdown-item-preset {
+  display: grid;
+  grid-template-columns: 24px minmax(0, 1fr) 124px;
+  align-items: center;
+  gap: 10px;
+  min-height: 36px;
+  padding: 5px 10px;
+}
+.preset-opt-thumb {
+  width: 24px;
+  height: 24px;
+  border-radius: var(--radius-sm);
+  object-fit: cover;
+  background: var(--surface);
+  display: block;
+  flex-shrink: 0;
+}
+.preset-opt-thumb-empty {
+  border: 1px solid var(--line);
+}
+.preset-opt-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ink-strong);
+  font-weight: 500;
+}
+.preset-opt-cat {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--muted);
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 
 /* Switches & Sliders (Section 4) */
 .control-row {
@@ -696,7 +740,7 @@ kbd {
   border-top: 1px solid var(--line);
 }
 .presets-scroll {
-  max-height: clamp(320px, 60vh, 620px);
+  max-height: clamp(280px, calc(100vh - 380px), 560px);
   overflow-y: auto;
   overscroll-behavior: contain;
   padding-right: 6px;
@@ -740,7 +784,7 @@ kbd {
   border-color: var(--line-strong);
 }
 .logs-scroll {
-  max-height: clamp(360px, 62vh, 680px);
+  max-height: clamp(260px, calc(100vh - 460px), 540px);
   overflow-y: auto;
   overscroll-behavior: contain;
   scrollbar-width: thin;
@@ -856,9 +900,15 @@ kbd {
 
 /* Full-Width Favorites Auto-Sliding Marquee (All Tabs) */
 .favorites-shelf {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 30;
   width: 100%;
   overflow: hidden;
-  padding: 12px 0 48px;
+  padding: 14px 0 20px;
+  background: linear-gradient(to bottom, transparent, var(--canvas) 18px, var(--canvas));
 }
 .favorites-track {
   width: 100%;
@@ -1156,12 +1206,22 @@ dialog.spotlight-dialog[open] { display: flex; flex-direction: column; }
 @media (max-width: 780px) {
   .panel-grid { grid-template-columns: minmax(0, 1fr); gap: 24px; }
 }
+@media (max-width: 600px), (max-height: 639px) {
+  .favorites-shelf {
+    position: static;
+    z-index: auto;
+    padding: 12px 0 36px;
+    background: transparent;
+  }
+  body:has(#favorites-shelf:not([hidden])) .page { padding-bottom: 32px; }
+}
 @media (max-width: 600px) {
   .page-tools { top: 12px; right: 12px; }
   .page { padding: 68px 16px 32px; }
   .page-header { padding-right: 0; }
   .meta-app { max-width: 120px; }
   .presets-scroll { max-height: 360px; }
+  .dropdown-item-preset { grid-template-columns: 24px minmax(0, 1fr) 100px; gap: 8px; }
   .form-row, .form-inline { grid-template-columns: minmax(0, 1fr); }
   .spotlight-option { gap: 12px; }
   .favorites-rail { gap: 12px; }

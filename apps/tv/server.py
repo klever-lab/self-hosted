@@ -8,6 +8,7 @@ Sends Roku ECP commands through grafana-pi's socket-activated proxy
 from __future__ import annotations
 
 import datetime as dt
+import html as html_lib
 import http.client
 import json
 import os
@@ -42,6 +43,7 @@ META_CACHE_FILE = DATA_DIR / "meta_cache.json"
 
 MAX_BODY_BYTES = 32_768
 MAX_FEED_BYTES = 512_000
+MAX_PAGE_META_BYTES = 512_000
 MAX_NAME_LEN = 80
 MAX_TEXT_LEN = 200
 MAX_ALARMS = 50
@@ -58,13 +60,13 @@ CSP_HEADER = (
     "style-src-attr 'unsafe-inline'; "
     "font-src https://fonts.gstatic.com; "
     "connect-src 'self'; "
-    "img-src 'self' https://*.scdn.co https://*.spotifycdn.com https://*.ytimg.com https://static.tvmaze.com; "
+    "img-src 'self' https://*.scdn.co https://*.spotifycdn.com https://*.ytimg.com https://static.tvmaze.com https://m.media-amazon.com https://*.roku.com; "
     "base-uri 'none'; "
     "form-action 'self'; "
     "frame-ancestors 'none'"
 )
 
-ALLOWED_THUMB_SUFFIXES = (".scdn.co", ".spotifycdn.com", ".ytimg.com", "static.tvmaze.com")
+ALLOWED_THUMB_SUFFIXES = (".scdn.co", ".spotifycdn.com", ".ytimg.com", "static.tvmaze.com", "m.media-amazon.com", ".roku.com")
 
 STATIC_FILES = {
     "/": ("index.html", "text/html; charset=utf-8"),
@@ -107,7 +109,7 @@ APP_SHORTCUTS = {
     "hdmi1": "tvinput.hdmi1", "computer": "tvinput.hdmi1", "pc": "tvinput.hdmi1", "laptop": "tvinput.hdmi1",
     "youtube": "837", "yt": "837", "spotify": "22297", "jellyfin": "592369",
     "netflix": "12", "prime": "13", "disney": "291097", "apple": "551012",
-    "tubi": "41468", "crave": "278425", "live": "tvinput.dtv",
+    "tubi": "41468", "crave": "278425", "roku": "151908", "rokuchannel": "151908", "live": "tvinput.dtv",
 }
 
 WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
@@ -124,6 +126,7 @@ DAY_MAP = {
 VALID_ALARM_ACTIONS = ("spotify", "youtube", "show", "app", "on", "off")
 VALID_PRESET_ACTIONS = ("spotify", "youtube", "show", "app")
 VALID_SOURCE_MODES = ("shuffle", "sequence")
+VALID_SHOW_MEDIA_TYPES = ("series", "movie", "episode", "live")
 
 SHOW_PROVIDERS = {
     "jellyfin": ("592369", "Jellyfin"),
@@ -135,6 +138,8 @@ SHOW_PROVIDERS = {
     "paramount": ("229863", "Paramount+"),
     "tubi": ("41468", "Tubi"),
     "netflix": ("12", "Netflix"),
+    "roku": ("151908", "The Roku Channel"),
+    "rokuchannel": ("151908", "The Roku Channel"),
 }
 
 STATE_LOCK = threading.RLock()
@@ -606,18 +611,31 @@ def parse_show_target(raw: str) -> dict:
             "provider_name": provider_name,
             "app_id": app_id,
             "content_id": cid,
-            "media_type": "movie" if media_type == "movie" else "series",
+            "media_type": media_type if media_type in VALID_SHOW_MEDIA_TYPES else "series",
             "slug_title": clean_title,
         }
 
-    # Shorthand: provider:[series|movie:]id
-    m_short = re.fullmatch(r"([a-z]+):(?:(series|movie):)?([A-Za-z0-9._-]{2,128})", s, re.I)
+    # Shorthand: provider:[series|movie|episode|live:]id
+    m_short = re.fullmatch(r"([a-z]+):(?:(series|movie|episode|live):)?([A-Za-z0-9._-]{2,128})", s, re.I)
     if m_short and m_short.group(1).lower() in SHOW_PROVIDERS:
         return _finish(m_short.group(1).lower(), m_short.group(3), (m_short.group(2) or "series").lower())
 
     parsed = urllib.parse.urlparse(s)
     host = (parsed.hostname or "").lower()
     path = parsed.path or ""
+
+    # The Roku Channel (before Jellyfin 'details' check so /details/... doesn't collide)
+    if host == "therokuchannel.roku.com" or host.endswith(".therokuchannel.roku.com"):
+        q_mt = (urllib.parse.parse_qs(parsed.query).get("mediaType") or [""])[0].strip().lower()
+        if m := re.search(r"/(?:[a-z]{2}(?:-[a-z]{2})?/)?details/([A-Za-z0-9._-]+)(?:/([^/?#]+))?", path, re.I):
+            mt = q_mt if q_mt in VALID_SHOW_MEDIA_TYPES else "series"
+            return _finish("roku", m.group(1), mt, m.group(2) or "")
+        if m := re.search(r"/(?:[a-z]{2}(?:-[a-z]{2})?/)?watch/([A-Za-z0-9._-]+)(?:/([^/?#]+))?", path, re.I):
+            mt = q_mt if q_mt in VALID_SHOW_MEDIA_TYPES else "episode"
+            return _finish("roku", m.group(1), mt, m.group(2) or "")
+        if m := re.search(r"/(?:[a-z]{2}(?:-[a-z]{2})?/)?live(?:-tv)?/([A-Za-z0-9._-]+)(?:/([^/?#]+))?", path, re.I):
+            mt = q_mt if q_mt in VALID_SHOW_MEDIA_TYPES else "live"
+            return _finish("roku", m.group(1), mt, m.group(2) or "")
 
     # Jellyfin URL (#/details?id=<id> or #!/details?id=<id> or ?id=<id>)
     if "details" in path.lower() or "details" in (parsed.fragment or "").lower() or "jellyfin" in host:
@@ -627,9 +645,12 @@ def parse_show_target(raw: str) -> dict:
         if jf_id:
             return _finish("jellyfin", jf_id, "series")
 
-    # Prime Video / Amazon
+    # Prime Video / Amazon (/detail/<id>, /detail/<slug>/<id>, /region/xx/detail/<id>, /gp/video/detail/<id>)
     if "primevideo.com" in host or host.startswith("amazon.") or ".amazon." in host:
-        if m := re.search(r"/(?:detail|gp/video/detail|dp)/([A-Za-z0-9]{8,20})", path):
+        if m := re.search(r"/(?:detail|gp/video/detail|dp)/([a-z0-9][a-z0-9-]*)/([A-Z0-9]{10,40})(?:/|$)", path):
+            if not m.group(1).startswith("ref="):
+                return _finish("prime", m.group(2), "series", m.group(1))
+        if m := re.search(r"/(?:detail|gp/video/detail|dp)/([A-Za-z0-9]{10,40})(?:/|$)", path):
             return _finish("prime", m.group(1), "series")
 
     # Disney+
@@ -665,7 +686,7 @@ def parse_show_target(raw: str) -> dict:
         if m := re.search(r"/(?:title|watch)/([0-9]{4,16})", path):
             return _finish("netflix", m.group(1), "series")
 
-    raise ValueError("Enter a supported show URL (Jellyfin, Prime Video, Disney+, Apple TV, Crave, Paramount+, Tubi, Netflix) or provider:id")
+    raise ValueError("Enter a supported show URL (The Roku Channel, Jellyfin, Prime Video, Disney+, Apple TV, Crave, Paramount+, Tubi, Netflix) or provider:id")
 
 
 def resolve_show_poster(query: str) -> dict | None:
@@ -753,8 +774,136 @@ def get_app_icon(app_id: str) -> tuple[str, bytes]:
     return ctype, data
 
 
+def _extract_html_meta_content(doc: str, prop: str) -> str:
+    p = re.escape(prop)
+    for pat in (
+        rf'<meta[^>]+(?:property|name)=["\']{p}["\'][^>]+content=["\']([^"\']+)["\']',
+        rf'<meta[^>]+content=["\']([^"\']+)["\'][^>]+(?:property|name)=["\']{p}["\']',
+    ):
+        if m := re.search(pat, doc, re.I):
+            return html_lib.unescape(m.group(1)).strip()
+    return ""
+
+
+def _map_show_media_type(raw_type: str) -> str:
+    val = (raw_type or "").strip().lower()
+    if val in ("movie", "film", "video.movie"):
+        return "movie"
+    if val in ("episode", "video.episode", "tvepisode"):
+        return "episode"
+    if val in ("live", "livestream", "channel"):
+        return "live"
+    if val in ("series", "tv", "tvseries", "tv show", "show", "season", "video.tv_show"):
+        return "series"
+    return ""
+
+
+def resolve_show_page_meta(info: dict, raw_url: str = "") -> dict | None:
+    """Resolve movie/show title, artwork, mediaType, and ASIN from allowlisted provider pages."""
+    provider = info.get("provider", "")
+    cid = info.get("content_id", "")
+    if provider == "prime":
+        fetch_url = f"https://www.primevideo.com/detail/{urllib.parse.quote(cid, safe='')}"
+        allowed_suffixes = ("primevideo.com", ".primevideo.com", "amazon.com", ".amazon.com", "amazon.ca", ".amazon.ca")
+    elif provider in ("roku", "rokuchannel"):
+        parsed_raw = urllib.parse.urlsplit((raw_url or "").strip())
+        raw_host = (parsed_raw.hostname or "").lower()
+        if parsed_raw.scheme == "https" and (raw_host == "therokuchannel.roku.com" or raw_host.endswith(".therokuchannel.roku.com")):
+            fetch_url = urllib.parse.urlunsplit(("https", raw_host, parsed_raw.path, "", ""))
+        else:
+            fetch_url = f"https://therokuchannel.roku.com/details/{urllib.parse.quote(cid, safe='')}"
+        allowed_suffixes = ("therokuchannel.roku.com",)
+    else:
+        return None
+
+    cache_key = f"page:{provider}:{cid}"
+    with STATE_LOCK:
+        cache = load_json(META_CACHE_FILE, {})
+        if cached := cache.get(cache_key):
+            return dict(cached)
+        failed_at = FAILED_META_CACHE.get(cache_key)
+        if failed_at and (time.monotonic() - failed_at) < 600:
+            return None
+
+    def _host_allowed(host: str) -> bool:
+        return any(host == suf or (suf.startswith(".") and host.endswith(suf)) for suf in allowed_suffixes)
+
+    req = urllib.request.Request(
+        fetch_url,
+        headers={
+            "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+            "Accept-Language": "en-US,en;q=0.9",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=6) as resp:
+            final_host = (urllib.parse.urlsplit(resp.geturl()).hostname or "").lower()
+            if not _host_allowed(final_host):
+                FAILED_META_CACHE[cache_key] = time.monotonic()
+                return None
+            doc = resp.read(MAX_PAGE_META_BYTES).decode("utf-8", errors="replace")
+    except (OSError, ValueError):
+        FAILED_META_CACHE[cache_key] = time.monotonic()
+        return None
+
+    raw_title = _extract_html_meta_content(doc, "og:title")
+    if not raw_title:
+        if m_t := re.search(r"<title[^>]*>(.*?)</title>", doc, re.I | re.S):
+            raw_title = html_lib.unescape(re.sub(r"\s+", " ", m_t.group(1))).strip()
+    raw_title = re.sub(r"^(?:Prime Video:\s*|Watch\s+)", "", raw_title, flags=re.I).strip()
+    raw_title = re.sub(r"\s*[|–-]\s*(?:Prime Video|Amazon(?:\.[a-z.]+)?|The Roku Channel)$", "", raw_title, flags=re.I).strip()
+    if raw_title.lower() in ("prime video", "roku", "the roku channel", "amazon"):
+        raw_title = ""
+
+    thumb = sanitize_thumbnail_url(_extract_html_meta_content(doc, "og:image"))
+
+    media_type = ""
+    roku_content_id = ""
+    if provider == "prime":
+        for pat in (
+            r"DVWebNode\.subPageType\s*=\s*['\"]([^'\"]+)['\"]",
+            r'"titleType"\s*:\s*"([^"]+)"',
+            r'"entityType"\s*:\s*"([^"]+)"',
+        ):
+            if m_mt := re.search(pat, doc, re.I):
+                media_type = _map_show_media_type(m_mt.group(1))
+                if media_type:
+                    break
+        if m_asin := re.search(r"DVWebNode\.pageTypeId\s*=\s*['\"](B0[A-Z0-9]{8})['\"]", doc):
+            roku_content_id = m_asin.group(1)
+        elif m_asin := re.search(rf'"asins"\s*:\s*\[\s*"(B0[A-Z0-9]{{8}})"\s*\]\s*,\s*"compactGTI"\s*:\s*"{re.escape(cid)}"', doc):
+            roku_content_id = m_asin.group(1)
+        elif m_asin := re.search(r"\b(B0[A-Z0-9]{8})\b", doc):
+            roku_content_id = m_asin.group(1)
+    else:
+        for candidate in (
+            _extract_html_meta_content(doc, "og:type"),
+            (m := re.search(r'"@type"\s*:\s*"([^"]+)"', doc)) and m.group(1) or "",
+        ):
+            media_type = _map_show_media_type(candidate)
+            if media_type:
+                break
+
+    meta = {
+        "title": raw_title[:160],
+        "thumbnail": thumb,
+        "media_type": media_type,
+        "roku_content_id": roku_content_id,
+    }
+    if not any(meta.values()):
+        return None
+    with STATE_LOCK:
+        cache = load_json(META_CACHE_FILE, {})
+        cache[cache_key] = meta
+        if len(cache) > 200:
+            for k in list(cache)[:-200]:
+                cache.pop(k, None)
+        save_json(META_CACHE_FILE, cache)
+    return meta
+
+
 def resolve_media_preview(action: str, target: str, *, hint_name: str = "") -> dict | None:
-    """Resolve title, author, kind, and cover/thumbnail via oEmbed, TVMaze, or Roku app icon."""
+    """Resolve title, author, kind, and cover/thumbnail via oEmbed, provider pages, TVMaze, or Roku app icon."""
     act = action.strip().lower()
     tgt = target.strip()
     if not tgt or act not in VALID_PRESET_ACTIONS:
@@ -776,13 +925,17 @@ def resolve_media_preview(action: str, target: str, *, hint_name: str = "") -> d
 
     if act == "show":
         info = parse_show_target(tgt)
-        lookup = hint_name.strip() or info["slug_title"]
-        poster = resolve_show_poster(lookup) if lookup else None
+        page_meta = resolve_show_page_meta(info, tgt)
+        media_type = (page_meta or {}).get("media_type") or info["media_type"]
+        page_title = (page_meta or {}).get("title") or ""
+        page_thumb = (page_meta or {}).get("thumbnail") or ""
+        lookup = hint_name.strip() or page_title or info["slug_title"]
+        poster = resolve_show_poster(lookup) if (lookup and media_type != "movie" and (not page_thumb or not page_title)) else None
         return {
-            "title": (poster or {}).get("title") or info["slug_title"] or info["provider_name"],
+            "title": page_title or (poster or {}).get("title") or info["slug_title"] or info["provider_name"],
             "author": info["provider_name"],
-            "thumbnail": (poster or {}).get("thumbnail") or f"/api/app-icon/{info['app_id']}",
-            "kind": info["media_type"],
+            "thumbnail": page_thumb or (poster or {}).get("thumbnail") or f"/api/app-icon/{info['app_id']}",
+            "kind": media_type,
             "provider": "show",
             "app_id": info["app_id"],
         }
@@ -940,13 +1093,20 @@ def execute_action(
             if volume is not None:
                 set_volume_normalized(volume)
             info = parse_show_target(target)
+            page_meta = resolve_show_page_meta(info, target)
+            media_type = (page_meta or {}).get("media_type") or info["media_type"]
+            content_id = (
+                (page_meta or {}).get("roku_content_id")
+                if info["provider"] == "prime"
+                else ""
+            ) or info["content_id"]
             path = (
                 f"/launch/{urllib.parse.quote(info['app_id'], safe='.')}"
-                f"?contentId={urllib.parse.quote(info['content_id'], safe='')}"
-                f"&mediaType={urllib.parse.quote(info['media_type'], safe='')}"
+                f"?contentId={urllib.parse.quote(content_id, safe='')}"
+                f"&mediaType={urllib.parse.quote(media_type, safe='')}"
             )
             ecp_post(path)
-            return f"Launched {info['provider_name']} ({info['content_id']})", info["content_id"]
+            return f"Launched {info['provider_name']} ({content_id})", content_id
         if act == "app":
             ensure_power_on()
             if volume is not None:

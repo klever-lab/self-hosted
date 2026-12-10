@@ -201,6 +201,18 @@ class TVServerUnitTests(unittest.TestCase):
         pv = tv_server.parse_show_target('https://www.primevideo.com/detail/B0863R383J')
         self.assertEqual((pv['app_id'], pv['content_id']), ('13', 'B0863R383J'))
 
+        pv26 = tv_server.parse_show_target('https://www.primevideo.com/detail/0N4FTQ4SLZT4K8KO6HFP7XSI1D')
+        self.assertEqual((pv26['app_id'], pv26['content_id']), ('13', '0N4FTQ4SLZT4K8KO6HFP7XSI1D'))
+
+        pv_reg = tv_server.parse_show_target('https://www.primevideo.com/region/na/detail/0N4FTQ4SLZT4K8KO6HFP7XSI1D?jic=16')
+        self.assertEqual((pv_reg['app_id'], pv_reg['content_id']), ('13', '0N4FTQ4SLZT4K8KO6HFP7XSI1D'))
+
+        pv_slug = tv_server.parse_show_target('https://www.primevideo.com/detail/thirteen-lives/0N4FTQ4SLZT4K8KO6HFP7XSI1D')
+        self.assertEqual((pv_slug['app_id'], pv_slug['content_id'], pv_slug['slug_title']), ('13', '0N4FTQ4SLZT4K8KO6HFP7XSI1D', 'Thirteen Lives'))
+
+        pv_gp = tv_server.parse_show_target('https://www.amazon.com/gp/video/detail/B09ZT9JX77/ref=atv_dp')
+        self.assertEqual((pv_gp['app_id'], pv_gp['content_id']), ('13', 'B09ZT9JX77'))
+
         dp = tv_server.parse_show_target('https://www.disneyplus.com/en-ca/series/the-bear/2437281')
         self.assertEqual((dp['app_id'], dp['content_id'], dp['slug_title']), ('291097', '2437281', 'The Bear'))
 
@@ -218,6 +230,26 @@ class TVServerUnitTests(unittest.TestCase):
 
         pm = tv_server.parse_show_target('https://www.paramountplus.com/shows/halo/')
         self.assertEqual((pm['app_id'], pm['content_id']), ('229863', 'halo'))
+
+        rc_det = tv_server.parse_show_target('https://therokuchannel.roku.com/details/10e1bde7c1d956d494b83d0e54b1c962/murder-house-flip')
+        self.assertEqual(
+            (rc_det['app_id'], rc_det['provider'], rc_det['content_id'], rc_det['media_type'], rc_det['slug_title']),
+            ('151908', 'roku', '10e1bde7c1d956d494b83d0e54b1c962', 'series', 'Murder House Flip'),
+        )
+        rc_det_bare = tv_server.parse_show_target('https://therokuchannel.roku.com/details/10e1bde7c1d956d494b83d0e54b1c962')
+        self.assertEqual((rc_det_bare['app_id'], rc_det_bare['media_type'], rc_det_bare['slug_title']), ('151908', 'series', ''))
+        rc_watch = tv_server.parse_show_target('https://therokuchannel.roku.com/watch/10e1bde7c1d956d494b83d0e54b1c962')
+        self.assertEqual((rc_watch['app_id'], rc_watch['provider'], rc_watch['media_type']), ('151908', 'roku', 'episode'))
+        rc_live = tv_server.parse_show_target('https://therokuchannel.roku.com/live/chan001')
+        self.assertEqual((rc_live['app_id'], rc_live['provider'], rc_live['media_type']), ('151908', 'roku', 'live'))
+        rc_short = tv_server.parse_show_target('roku:10e1bde7c1d956d494b83d0e54b1c962')
+        self.assertEqual((rc_short['app_id'], rc_short['media_type']), ('151908', 'series'))
+        rc_short_m = tv_server.parse_show_target('roku:movie:abcd1234')
+        self.assertEqual((rc_short_m['app_id'], rc_short_m['media_type']), ('151908', 'movie'))
+        rc_short_l = tv_server.parse_show_target('roku:live:chan99')
+        self.assertEqual((rc_short_l['app_id'], rc_short_l['media_type']), ('151908', 'live'))
+        rc_short_e = tv_server.parse_show_target('rokuchannel:episode:ep1234')
+        self.assertEqual((rc_short_e['app_id'], rc_short_e['provider'], rc_short_e['media_type']), ('151908', 'rokuchannel', 'episode'))
 
         with self.assertRaises(ValueError):
             tv_server.parse_show_target('https://example.com/random')
@@ -249,6 +281,68 @@ class TVServerUnitTests(unittest.TestCase):
                 poster = tv_server.resolve_show_poster('Severance')
             self.assertEqual(poster['title'], 'Severance')
             self.assertIn('static.tvmaze.com', poster['thumbnail'])
+
+    def test_prime_and_roku_page_metadata_resolution(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp)
+            prime_html = (
+                '<html><head>'
+                '<title>Prime Video: Thirteen Lives</title>'
+                '<meta property="og:image" content="https://m.media-amazon.com/images/S/pv-target-images/thirteen.jpg">'
+                "</head><body><script>DVWebNode.subPageType='Movie';DVWebNode.pageTypeId='B09ZT9JX77';</script></body></html>"
+            ).encode('utf-8')
+            roku_html = (
+                '<html><head>'
+                '<meta property="og:title" content="Murder House Flip | The Roku Channel">'
+                '<meta property="og:image" content="https://images.sr.roku.com/thumbs/murder.jpg">'
+                '<meta property="og:type" content="video.tv_show">'
+                '</head><body></body></html>'
+            ).encode('utf-8')
+
+            class FakeResp:
+                def __init__(self, url, payload):
+                    self._url = url
+                    self._payload = payload
+                def geturl(self):
+                    return self._url
+                def read(self, _n=-1):
+                    return self._payload
+                def __enter__(self):
+                    return self
+                def __exit__(self, *a):
+                    return False
+
+            def fake_urlopen(req, timeout=6):
+                if 'primevideo.com' in req.full_url:
+                    return FakeResp('https://www.primevideo.com/detail/0N4FTQ4SLZT4K8KO6HFP7XSI1D', prime_html)
+                if 'enguard-test' in req.full_url:
+                    return FakeResp('https://app.roku.com/enguard/en-ca', b'<title>Roku</title>')
+                return FakeResp('https://therokuchannel.roku.com/details/10e1bde7c1d956d494b83d0e54b1c962/murder-house-flip', roku_html)
+
+            with (
+                patch.object(tv_server, 'DATA_DIR', data),
+                patch.object(tv_server, 'META_CACHE_FILE', data / 'meta_cache.json'),
+                patch.object(tv_server, 'FAILED_META_CACHE', {}),
+                patch.object(tv_server.urllib.request, 'urlopen', side_effect=fake_urlopen),
+            ):
+                pv_preview = tv_server.resolve_media_preview('show', 'https://www.primevideo.com/detail/0N4FTQ4SLZT4K8KO6HFP7XSI1D')
+                pv_page = tv_server.resolve_show_page_meta(tv_server.parse_show_target('https://www.primevideo.com/detail/0N4FTQ4SLZT4K8KO6HFP7XSI1D'))
+                rc_guard = tv_server.resolve_show_page_meta(
+                    tv_server.parse_show_target('https://therokuchannel.roku.com/details/enguard-test/house'),
+                    'https://therokuchannel.roku.com/details/enguard-test/house',
+                )
+                rc_page = tv_server.resolve_show_page_meta(
+                    tv_server.parse_show_target('https://therokuchannel.roku.com/details/10e1bde7c1d956d494b83d0e54b1c962/murder-house-flip'),
+                    'https://therokuchannel.roku.com/details/10e1bde7c1d956d494b83d0e54b1c962/murder-house-flip',
+                )
+            self.assertEqual(pv_preview['title'], 'Thirteen Lives')
+            self.assertEqual(pv_preview['kind'], 'movie')
+            self.assertEqual(pv_preview['thumbnail'], 'https://m.media-amazon.com/images/S/pv-target-images/thirteen.jpg')
+            self.assertEqual(pv_page['roku_content_id'], 'B09ZT9JX77')
+            self.assertIsNone(rc_guard)
+            self.assertEqual(rc_page['title'], 'Murder House Flip')
+            self.assertEqual(rc_page['thumbnail'], 'https://images.sr.roku.com/thumbs/murder.jpg')
+            self.assertEqual(rc_page['media_type'], 'series')
 
     def test_time_duration_and_volume_bounds(self):
         self.assertEqual(tv_server.parse_time_hhmm('07:30'), (7, 30))
