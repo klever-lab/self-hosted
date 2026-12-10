@@ -1260,7 +1260,7 @@ dialog.spotlight-dialog[open] { display: flex; flex-direction: column; }
 @media (max-width: 780px) {
   .panel-grid { grid-template-columns: minmax(0, 1fr); gap: 24px; }
 }
-@media (max-width: 600px), (max-height: 639px) {
+@media (max-width: 640px), (max-height: 639px) {
   .favorites-shelf {
     position: static;
     z-index: auto;

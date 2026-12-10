@@ -238,6 +238,13 @@ class TVServerUnitTests(unittest.TestCase):
         )
         rc_det_bare = tv_server.parse_show_target('https://therokuchannel.roku.com/details/10e1bde7c1d956d494b83d0e54b1c962')
         self.assertEqual((rc_det_bare['app_id'], rc_det_bare['media_type'], rc_det_bare['slug_title']), ('151908', 'series', ''))
+        rc_app = tv_server.parse_show_target('https://app.roku.com/details/c670d76bd2be57acaa8f145f53ccef38/house')
+        self.assertEqual(
+            (rc_app['app_id'], rc_app['provider'], rc_app['content_id'], rc_app['media_type'], rc_app['slug_title']),
+            ('151908', 'roku', 'c670d76bd2be57acaa8f145f53ccef38', 'series', 'House'),
+        )
+        rc_www = tv_server.parse_show_target('https://www.roku.com/details/c670d76bd2be57acaa8f145f53ccef38/house')
+        self.assertEqual((rc_www['app_id'], rc_www['content_id']), ('151908', 'c670d76bd2be57acaa8f145f53ccef38'))
         rc_watch = tv_server.parse_show_target('https://therokuchannel.roku.com/watch/10e1bde7c1d956d494b83d0e54b1c962')
         self.assertEqual((rc_watch['app_id'], rc_watch['provider'], rc_watch['media_type']), ('151908', 'roku', 'episode'))
         rc_live = tv_server.parse_show_target('https://therokuchannel.roku.com/live/chan001')
@@ -768,3 +775,39 @@ class TVServerHTTPAndCLITests(unittest.TestCase):
         )
         self.assertEqual(st_pr, 200, pr_body)
         self.assertEqual(json.loads(pr_body)['preset']['action'], 'spotify')
+
+    def test_search_endpoint_and_validation(self):
+        with patch.object(tv_server, 'ecp_post') as mock_post:
+            st, _, body = self.raw_request(
+                'POST',
+                '/api/search',
+                json.dumps({'keyword': 'House MD'}).encode('utf-8'),
+                headers={'Content-Type': 'application/json'},
+            )
+            self.assertEqual(st, 200, body)
+            self.assertIn("House MD", json.loads(body)['message'])
+            mock_post.assert_called_with('/search/browse?keyword=House%20MD&launch=true')
+
+        st_empty, _, _ = self.raw_request(
+            'POST',
+            '/api/search',
+            json.dumps({'keyword': '   '}).encode('utf-8'),
+            headers={'Content-Type': 'application/json'},
+        )
+        self.assertEqual(st_empty, 400)
+
+        st_ctrl, _, _ = self.raw_request(
+            'POST',
+            '/api/search',
+            json.dumps({'keyword': 'House\nMD'}).encode('utf-8'),
+            headers={'Content-Type': 'application/json'},
+        )
+        self.assertEqual(st_ctrl, 400)
+
+        st_csrf, _, _ = self.raw_request(
+            'POST',
+            '/api/search',
+            json.dumps({'keyword': 'House'}).encode('utf-8'),
+            headers={'Content-Type': 'application/json', 'Sec-Fetch-Site': 'cross-site'},
+        )
+        self.assertEqual(st_csrf, 403)

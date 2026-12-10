@@ -211,7 +211,7 @@
   }
 
   /* ---- API Helper ---- */
-  async function api(path, body = null, method = null) {
+  async function api(path, body = null, method = null, { silent = false } = {}) {
     const m = method || (body !== null ? "POST" : "GET");
     const opts = { method: m, headers: { Accept: "application/json" } };
     if (body !== null) {
@@ -222,7 +222,7 @@
       const r = await fetch(path, opts);
       const data = await r.json();
       if (!r.ok || data.ok === false) throw new Error(data.error || `HTTP ${r.status}`);
-      if (data.message) showToast(data.message, "good");
+      if (data.message && !silent) showToast(data.message, "good");
       if (m !== "GET") setTimeout(() => refresh(false), 300);
       return data;
     } catch (err) {
@@ -251,7 +251,7 @@
     }
   }
 
-  [["tv-text", "tv-text-err"], ["sp-url", "sp-url-err"], ["yt-url", "yt-url-err"],
+  [["tv-text", "tv-text-err"],
    ["pr-name", "pr-name-err"], ["pr-target", "pr-target-err"],
    ["al-name", "al-name-err"], ["al-time", "al-time-err"],
    ["tm-name", "tm-name-err"], ["tm-dur", "tm-dur-err"]
@@ -590,6 +590,7 @@
         if (
           h === "therokuchannel.roku.com" ||
           h.endsWith(".therokuchannel.roku.com") ||
+          ((h === "app.roku.com" || h === "www.roku.com" || h === "roku.com") && /\/(?:details|watch|live(?:-tv)?)\//i.test(p)) ||
           h.includes("primevideo.com") ||
           h.startsWith("amazon.") ||
           h.includes(".amazon.") ||
@@ -1245,9 +1246,22 @@
   ];
 
   function currentSpotlightItems() {
-    const src = spotlightMode === "destinations" ? DESTINATIONS : COMMANDS;
-    const q = spotlightInput.value.trim().toLowerCase();
-    return q ? src.filter((x) => x.label.toLowerCase().includes(q)) : src;
+    const rawQ = spotlightInput.value.trim();
+    const q = rawQ.toLowerCase();
+    if (spotlightMode === "destinations") {
+      return q ? DESTINATIONS.filter((x) => x.label.toLowerCase().includes(q)) : DESTINATIONS;
+    }
+    const matches = q ? COMMANDS.filter((x) => x.label.toLowerCase().includes(q)) : COMMANDS.slice();
+    if (rawQ) {
+      matches.push({
+        id: "search-tv",
+        label: `Search TV for "${rawQ}"`,
+        keys: ["↵"],
+        ariaKey: "Enter",
+        run: () => api("/api/search", { keyword: rawQ }),
+      });
+    }
+    return matches;
   }
 
   function renderSpotlight() {
@@ -1310,7 +1324,7 @@
     spotlightInput.value = "";
     spotlightIdx = 0;
     const isDest = mode === "destinations";
-    spotlightInput.placeholder = isDest ? "Jump to a section" : "Type a command…";
+    spotlightInput.placeholder = isDest ? "Jump to a section" : "Type a command or search TV…";
     spotlightInput.setAttribute("aria-label", isDest ? "Jump to a section" : "Search commands");
     spotlightList.setAttribute("aria-label", isDest ? "Sections" : "Commands");
     if (!spotlightDialog.open) openModal(spotlightDialog, invoker || $("spotlight-launcher"));
@@ -1325,6 +1339,9 @@
       ["Open search and commands", [[IS_MAC ? "⌘" : "Ctrl", "K"], ["Ctrl", "Space"]]],
       ...COMMANDS.map((c) => [c.label, [c.keys]]),
       ...DESTINATIONS.map((d) => [`Jump to ${d.label}`, [d.keys]]),
+      ["Remote: D-pad navigate", [["↑", "↓", "←", "→"]]],
+      ["Remote: Select / Back / Play", [["Enter"], ["Backspace"], ["Space"]]],
+      ["Remote: Volume up / down / mute", [["+"], ["-"], ["M"]]],
     ];
     for (const [label, combos] of rows) {
       const li = document.createElement("li");
@@ -1370,7 +1387,7 @@
 
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") { e.preventDefault(); openSpotlight("commands"); return; }
     if (e.ctrlKey && e.code === "Space") { e.preventDefault(); openSpotlight("commands"); return; }
-    if (inField) return;
+    if (inField || inSpotlight) return;
     if (e.altKey && !e.shiftKey && e.key.toLowerCase() === "j") { e.preventDefault(); openSpotlight("destinations"); }
     else if (e.altKey && !e.shiftKey && e.key === "/") { e.preventDefault(); openShortcuts(); }
     else if (e.altKey && e.shiftKey && e.key.toLowerCase() === "t") { e.preventDefault(); toggleTheme(); }
@@ -1378,7 +1395,85 @@
     else if (e.altKey && e.shiftKey && e.key.toLowerCase() === "x") { e.preventDefault(); api("/api/power", { action: "off" }); }
     else if (e.altKey && e.shiftKey && e.key.toLowerCase() === "c") { e.preventDefault(); api("/api/app", { target: "hdmi1" }); }
     else if (e.altKey && !e.shiftKey && ["1", "2", "3", "4", "5"].includes(e.key)) { e.preventDefault(); selectTab(TABS[Number(e.key) - 1], true); }
+    else if (activeTab === "remote" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      const activeEl = document.activeElement;
+      const onTabOrRange = Boolean(activeEl && activeEl.matches("[role='tab'], input[type='range']"));
+      const onInteractive = Boolean(activeEl && activeEl.matches("button, a, summary, [role='tab'], [role='switch'], [role='button']"));
+      const arrowMap = { ArrowUp: "Up", ArrowDown: "Down", ArrowLeft: "Left", ArrowRight: "Right" };
+      if (arrowMap[e.key] && !onTabOrRange) {
+        e.preventDefault();
+        api("/api/key", { key: arrowMap[e.key], count: 1 }, null, { silent: true });
+      } else if (e.key === "Enter" && !onInteractive) {
+        e.preventDefault();
+        api("/api/key", { key: "Select", count: 1 }, null, { silent: true });
+      } else if (e.key === "Backspace") {
+        e.preventDefault();
+        api("/api/key", { key: "Back", count: 1 }, null, { silent: true });
+      } else if (e.key === " " && !onInteractive) {
+        e.preventDefault();
+        api("/api/key", { key: "Play", count: 1 });
+      } else if (e.key === "+" || e.key === "=") {
+        e.preventDefault();
+        api("/api/volume", { mode: "up", value: 1 }, null, { silent: true });
+      } else if (e.key === "-") {
+        e.preventDefault();
+        api("/api/volume", { mode: "down", value: 1 }, null, { silent: true });
+      } else if (e.key === "m" || e.key === "M") {
+        e.preventDefault();
+        api("/api/volume", { mode: "mute" });
+      }
+    }
   });
+
+  /* ---- Hold-to-Repeat on D-pad & Volume ---- */
+  const REPEATABLE_KEYS = new Set(["Up", "Down", "Left", "Right"]);
+  const holdRepeat = { delayId: 0, intervalId: 0, targetBtn: null, didRepeat: false, inFlight: false, suppressClickUntil: 0 };
+
+  function fireRepeatableButton(btn) {
+    if (holdRepeat.inFlight) return;
+    holdRepeat.inFlight = true;
+    const req = btn.dataset.key
+      ? api("/api/key", { key: btn.dataset.key, count: 1 }, null, { silent: true })
+      : api("/api/volume", { mode: btn.dataset.volMode, value: Number(btn.dataset.volVal || 1) }, null, { silent: true });
+    req.catch(() => {}).finally(() => { holdRepeat.inFlight = false; });
+  }
+
+  function stopHoldRepeat(markSuppress = false) {
+    if (holdRepeat.delayId) { clearTimeout(holdRepeat.delayId); holdRepeat.delayId = 0; }
+    if (holdRepeat.intervalId) { clearInterval(holdRepeat.intervalId); holdRepeat.intervalId = 0; }
+    if (markSuppress && holdRepeat.didRepeat) {
+      holdRepeat.suppressClickUntil = performance.now() + 250;
+    }
+    holdRepeat.targetBtn = null;
+    holdRepeat.didRepeat = false;
+  }
+
+  document.addEventListener("pointerdown", (e) => {
+    if (e.pointerType === "mouse" && e.button !== 0) return;
+    const btn = e.target.closest("[data-key], [data-vol-mode]");
+    if (!btn) return;
+    const isRepKey = Boolean(btn.dataset.key && REPEATABLE_KEYS.has(btn.dataset.key));
+    const isRepVol = btn.dataset.volMode === "up" || btn.dataset.volMode === "down";
+    if (!isRepKey && !isRepVol) return;
+    stopHoldRepeat(false);
+    holdRepeat.targetBtn = btn;
+    holdRepeat.didRepeat = false;
+    btn.addEventListener("pointerleave", () => stopHoldRepeat(true), { once: true });
+    holdRepeat.delayId = setTimeout(() => {
+      holdRepeat.delayId = 0;
+      if (holdRepeat.targetBtn !== btn) return;
+      holdRepeat.didRepeat = true;
+      fireRepeatableButton(btn);
+      holdRepeat.intervalId = setInterval(() => {
+        if (holdRepeat.targetBtn !== btn) { stopHoldRepeat(false); return; }
+        fireRepeatableButton(btn);
+      }, 120);
+    }, 350);
+  });
+
+  window.addEventListener("pointerup", () => stopHoldRepeat(true));
+  window.addEventListener("pointercancel", () => stopHoldRepeat(true));
+  window.addEventListener("blur", () => stopHoldRepeat(false));
 
   /* ---- Delegated Control Actions (Zero Inline Handlers!) ---- */
   document.addEventListener("click", (e) => {
@@ -1386,10 +1481,15 @@
     if (pBtn) { api("/api/power", { action: pBtn.dataset.power }); return; }
 
     const kBtn = e.target.closest("[data-key]");
-    if (kBtn) { api("/api/key", { key: kBtn.dataset.key, count: 1 }); return; }
+    if (kBtn) {
+      if (performance.now() < holdRepeat.suppressClickUntil) return;
+      api("/api/key", { key: kBtn.dataset.key, count: 1 });
+      return;
+    }
 
     const vBtn = e.target.closest("[data-vol-mode]");
     if (vBtn) {
+      if (performance.now() < holdRepeat.suppressClickUntil) return;
       const mode = vBtn.dataset.volMode;
       const body = mode === "mute" ? { mode } : { mode, value: Number(vBtn.dataset.volVal || 1) };
       api("/api/volume", body);
@@ -2458,5 +2558,11 @@
   }
 
   refresh(true);
-  setInterval(() => refresh(false), 5000);
+  setInterval(() => {
+    if (!document.hidden) refresh(false);
+  }, 5000);
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) stopHoldRepeat(false);
+    else refresh(false);
+  });
 })();

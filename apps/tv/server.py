@@ -127,6 +127,12 @@ VALID_ALARM_ACTIONS = ("spotify", "youtube", "show", "app", "on", "off")
 VALID_PRESET_ACTIONS = ("spotify", "youtube", "show", "app")
 VALID_SOURCE_MODES = ("shuffle", "sequence")
 VALID_SHOW_MEDIA_TYPES = ("series", "movie", "episode", "live")
+ROKU_SHOW_HOSTS = ("therokuchannel.roku.com", "app.roku.com", "www.roku.com", "roku.com")
+
+
+def _is_roku_show_host(host: str) -> bool:
+    h = (host or "").lower()
+    return h in ROKU_SHOW_HOSTS or h.endswith(".therokuchannel.roku.com")
 
 SHOW_PROVIDERS = {
     "jellyfin": ("592369", "Jellyfin"),
@@ -625,7 +631,7 @@ def parse_show_target(raw: str) -> dict:
     path = parsed.path or ""
 
     # The Roku Channel (before Jellyfin 'details' check so /details/... doesn't collide)
-    if host == "therokuchannel.roku.com" or host.endswith(".therokuchannel.roku.com"):
+    if _is_roku_show_host(host):
         q_mt = (urllib.parse.parse_qs(parsed.query).get("mediaType") or [""])[0].strip().lower()
         if m := re.search(r"/(?:[a-z]{2}(?:-[a-z]{2})?/)?details/([A-Za-z0-9._-]+)(?:/([^/?#]+))?", path, re.I):
             mt = q_mt if q_mt in VALID_SHOW_MEDIA_TYPES else "series"
@@ -831,11 +837,11 @@ def resolve_show_page_meta(info: dict, raw_url: str = "") -> dict | None:
     elif provider in ("roku", "rokuchannel"):
         parsed_raw = urllib.parse.urlsplit((raw_url or "").strip())
         raw_host = (parsed_raw.hostname or "").lower()
-        if parsed_raw.scheme == "https" and (raw_host == "therokuchannel.roku.com" or raw_host.endswith(".therokuchannel.roku.com")):
+        if parsed_raw.scheme == "https" and _is_roku_show_host(raw_host):
             fetch_url = urllib.parse.urlunsplit(("https", raw_host, parsed_raw.path, "", ""))
         else:
             fetch_url = f"https://therokuchannel.roku.com/details/{urllib.parse.quote(cid, safe='')}"
-        allowed_suffixes = ("therokuchannel.roku.com",)
+        allowed_suffixes = ROKU_SHOW_HOSTS + (".therokuchannel.roku.com",)
     else:
         return None
 
@@ -860,8 +866,9 @@ def resolve_show_page_meta(info: dict, raw_url: str = "") -> dict | None:
     )
     try:
         with urllib.request.urlopen(req, timeout=6) as resp:
-            final_host = (urllib.parse.urlsplit(resp.geturl()).hostname or "").lower()
-            if not _host_allowed(final_host):
+            final_parsed = urllib.parse.urlsplit(resp.geturl())
+            final_host = (final_parsed.hostname or "").lower()
+            if not _host_allowed(final_host) or "/enguard" in (final_parsed.path or "").lower():
                 FAILED_META_CACHE[cache_key] = time.monotonic()
                 return None
             doc = resp.read(MAX_PAGE_META_BYTES).decode("utf-8", errors="replace")
@@ -1769,6 +1776,22 @@ class TVHandler(BaseHTTPRequestHandler):
         record_event("remote:type", msg, category="remote", method="POST", path="/api/type", duration_ms=round((time.monotonic() - t0) * 1000), details={"length": len(text), "preview": text[:60]})
         return {"ok": True, "message": msg}
 
+    def _post_search(self, body: dict) -> dict:
+        t0 = time.monotonic()
+        kw = str(body.get("keyword", "")).strip()
+        if not kw:
+            raise ValueError("Enter a search query")
+        if len(kw) > MAX_TEXT_LEN:
+            raise ValueError(f"Search query must be at most {MAX_TEXT_LEN} characters")
+        if any(ord(ch) < 32 for ch in kw):
+            raise ValueError("Search query cannot contain control characters")
+        with ECP_LOCK:
+            ensure_power_on()
+            ecp_post(f"/search/browse?keyword={urllib.parse.quote(kw, safe='')}&launch=true")
+        msg = f"Searching TV for '{kw}'"
+        record_event("remote:search", msg, category="remote", method="POST", path="/api/search", duration_ms=round((time.monotonic() - t0) * 1000), details={"keyword": kw})
+        return {"ok": True, "message": msg}
+
     def _post_volume(self, body: dict) -> dict:
         t0 = time.monotonic()
         mode = str(body.get("mode", "")).strip().lower()
@@ -2009,6 +2032,7 @@ class TVHandler(BaseHTTPRequestHandler):
                 "/api/power": self._post_power,
                 "/api/key": self._post_key,
                 "/api/type": self._post_type,
+                "/api/search": self._post_search,
                 "/api/volume": self._post_volume,
                 "/api/play": self._post_play,
                 "/api/app": lambda b: self._post_media("app", b),
