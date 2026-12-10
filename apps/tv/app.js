@@ -1,0 +1,1057 @@
+(() => {
+  "use strict";
+
+  const IS_MAC = /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
+  const ALT_LABEL = IS_MAC ? "⌥" : "Alt";
+  const TABS = ["remote", "media", "alarms", "timers"];
+
+  let state = null;
+  let activeTab = "remote";
+  let renameSlug = "";
+  let dialogInvokers = new WeakMap();
+  const toastHistory = [];
+
+  const $ = (id) => document.getElementById(id);
+
+  function fmtDuration(sec) {
+    sec = Math.max(0, Math.floor(sec || 0));
+    const h = Math.floor(sec / 3600);
+    const m = Math.floor((sec % 3600) / 60);
+    const s = sec % 60;
+    return h
+      ? `${h}h ${String(m).padStart(2, "0")}m ${String(s).padStart(2, "0")}s`
+      : `${m}m ${String(s).padStart(2, "0")}s`;
+  }
+
+  function svgIcon(name, cls = "icon") {
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.setAttribute("class", cls);
+    svg.setAttribute("aria-hidden", "true");
+    svg.setAttribute("focusable", "false");
+    const use = document.createElementNS("http://www.w3.org/2000/svg", "use");
+    use.setAttribute("href", `#lucide-${name}`);
+    svg.appendChild(use);
+    return svg;
+  }
+
+  /* ---- Theme ---- */
+  function applyTheme(theme) {
+    if (theme === "light") {
+      document.documentElement.setAttribute("data-theme", "light");
+      $("theme-icon").querySelector("use").setAttribute("href", "#lucide-moon");
+    } else {
+      document.documentElement.removeAttribute("data-theme");
+      $("theme-icon").querySelector("use").setAttribute("href", "#lucide-sun");
+    }
+    try { localStorage.setItem("tv-theme", theme); } catch {}
+  }
+
+  function toggleTheme() {
+    const next = document.documentElement.getAttribute("data-theme") === "light" ? "dark" : "light";
+    applyTheme(next);
+  }
+
+  try {
+    const saved = localStorage.getItem("tv-theme");
+    if (saved === "light") applyTheme("light");
+  } catch {}
+
+  /* ---- Dialogs (Design Guide Section 8) ---- */
+  function openModal(dialog, invoker) {
+    dialogInvokers.set(dialog, invoker || document.activeElement);
+    dialog.showModal();
+  }
+
+  function closeModal(dialog) {
+    if (dialog.open) dialog.close();
+  }
+
+  document.querySelectorAll("dialog").forEach((dlg) => {
+    dlg.addEventListener("click", (e) => {
+      if (e.target === dlg) closeModal(dlg);
+    });
+    dlg.addEventListener("close", () => {
+      const invoker = dialogInvokers.get(dlg);
+      if (invoker && typeof invoker.focus === "function") {
+        invoker.focus({ preventScroll: true });
+      }
+    });
+  });
+
+  document.addEventListener("click", (e) => {
+    const closeBtn = e.target.closest("[data-close-dialog]");
+    if (closeBtn) {
+      const target = $(closeBtn.dataset.closeDialog);
+      if (target) closeModal(target);
+    }
+  });
+
+  /* ---- Toasts & Archived Corner Tray (Design Guide Section 12) ---- */
+  const toastContainer = $("toast-container");
+
+  function syncToastContainerState() {
+    const toasts = Array.from(toastContainer.querySelectorAll(".toast"));
+    const hasAny = toasts.length > 0;
+    const allArchived = hasAny && toasts.every((t) => t.classList.contains("is-archived"));
+    toastContainer.classList.toggle("has-history", hasAny);
+    toastContainer.classList.toggle("is-resting", allArchived);
+  }
+
+  function openToastHistory(invoker) {
+    const list = $("toast-history-list");
+    list.replaceChildren();
+    if (!toastHistory.length) {
+      const li = document.createElement("li");
+      li.className = "empty-state";
+      li.textContent = "No notifications recorded in this session.";
+      list.appendChild(li);
+    } else {
+      for (const item of toastHistory) {
+        const li = document.createElement("li");
+        li.className = "toast-history-item";
+        li.dataset.tone = item.tone;
+        li.appendChild(svgIcon(item.tone === "danger" ? "octagon-x" : "check", `icon toast-history-icon ${item.tone === "danger" ? "toast-icon-danger" : "toast-icon-good"}`));
+        const copy = document.createElement("div");
+        copy.style.display = "grid";
+        copy.style.gap = "4px";
+        const msg = document.createElement("div");
+        msg.style.color = "var(--ink-strong)";
+        msg.textContent = item.message;
+        const t = document.createElement("time");
+        t.className = "toast-history-time";
+        t.dateTime = item.iso;
+        t.textContent = new Date(item.iso).toLocaleString();
+        copy.append(msg, t);
+        li.appendChild(copy);
+        list.appendChild(li);
+      }
+    }
+    openModal($("toast-history-dialog"), invoker);
+  }
+
+  function showToast(message, tone = "good") {
+    const iso = new Date().toISOString();
+    toastHistory.unshift({ message, tone, iso });
+    if (toastHistory.length > 50) toastHistory.length = 50;
+
+    const toast = document.createElement("div");
+    toast.className = "toast";
+    toast.dataset.tone = tone;
+    toast.setAttribute("role", tone === "danger" ? "alert" : "status");
+
+    const mainBtn = document.createElement("button");
+    mainBtn.type = "button";
+    mainBtn.className = "toast-main";
+    mainBtn.appendChild(svgIcon(tone === "danger" ? "octagon-x" : "check", `icon ${tone === "danger" ? "toast-icon-danger" : "toast-icon-good"}`));
+    const span = document.createElement("span");
+    span.textContent = message;
+    mainBtn.appendChild(span);
+    mainBtn.addEventListener("click", () => openToastHistory(mainBtn));
+    toast.appendChild(mainBtn);
+    toastContainer.prepend(toast);
+
+    while (toastContainer.children.length > 6) {
+      toastContainer.lastElementChild.remove();
+    }
+    syncToastContainerState();
+
+    if (tone !== "danger") {
+      let remaining = 5000;
+      let start = performance.now();
+      let timerId = null;
+
+      const archive = () => {
+        toast.classList.add("is-archived");
+        syncToastContainerState();
+      };
+      const startTimer = () => {
+        start = performance.now();
+        timerId = setTimeout(archive, remaining);
+      };
+      const pauseTimer = () => {
+        if (!timerId) return;
+        clearTimeout(timerId);
+        timerId = null;
+        remaining = Math.max(0, remaining - (performance.now() - start));
+      };
+
+      toast.addEventListener("mouseenter", pauseTimer);
+      toast.addEventListener("focusin", pauseTimer);
+      toast.addEventListener("mouseleave", () => { if (!toast.classList.contains("is-archived") && !toast.contains(document.activeElement)) startTimer(); });
+      toast.addEventListener("focusout", () => { if (!toast.classList.contains("is-archived") && !toast.contains(document.activeElement)) startTimer(); });
+      startTimer();
+    }
+  }
+
+  /* ---- Loading Button Helper (Design Guide Section 1) ---- */
+  async function withButtonLoading(btn, busyLabel, fn) {
+    if (!btn) return fn();
+    const origWidth = btn.getBoundingClientRect().width;
+    const origNodes = Array.from(btn.childNodes);
+    btn.style.minWidth = `${Math.ceil(origWidth)}px`;
+    btn.disabled = true;
+    btn.setAttribute("aria-busy", "true");
+    btn.replaceChildren(svgIcon("loader-circle", "icon spinner"), document.createTextNode(busyLabel));
+    try {
+      return await fn();
+    } finally {
+      btn.disabled = false;
+      btn.removeAttribute("aria-busy");
+      btn.replaceChildren(...origNodes);
+      btn.style.minWidth = "";
+    }
+  }
+
+  /* ---- API Helper ---- */
+  async function api(path, body = null, method = null) {
+    const m = method || (body !== null ? "POST" : "GET");
+    const opts = { method: m, headers: { Accept: "application/json" } };
+    if (body !== null) {
+      opts.headers["Content-Type"] = "application/json";
+      opts.body = JSON.stringify(body);
+    }
+    try {
+      const r = await fetch(path, opts);
+      const data = await r.json();
+      if (!r.ok || data.ok === false) throw new Error(data.error || `HTTP ${r.status}`);
+      if (data.message) showToast(data.message, "good");
+      if (m !== "GET") setTimeout(() => refresh(false), 300);
+      return data;
+    } catch (err) {
+      showToast(err.message, "danger");
+      throw err;
+    }
+  }
+
+  /* ---- Inline Validation Helper (Design Guide Section 3) ---- */
+  function setFieldError(inputId, errId, message) {
+    const inp = $(inputId);
+    const err = $(errId);
+    if (!inp || !err) return;
+    if (message) {
+      inp.classList.add("is-invalid");
+      inp.setAttribute("aria-invalid", "true");
+      inp.setAttribute("aria-describedby", errId);
+      err.textContent = message;
+      err.hidden = false;
+    } else {
+      inp.classList.remove("is-invalid");
+      inp.removeAttribute("aria-invalid");
+      inp.removeAttribute("aria-describedby");
+      err.textContent = "";
+      err.hidden = true;
+    }
+  }
+
+  [["tv-text", "tv-text-err"], ["sp-url", "sp-url-err"], ["yt-url", "yt-url-err"],
+   ["pr-name", "pr-name-err"], ["pr-target", "pr-target-err"],
+   ["al-name", "al-name-err"], ["al-time", "al-time-err"], ["al-target", "al-target-err"],
+   ["tm-name", "tm-name-err"], ["tm-dur", "tm-dur-err"], ["rename-input", "rename-input-err"]
+  ].forEach(([i, e]) => {
+    $(i)?.addEventListener("input", () => setFieldError(i, e, ""));
+  });
+
+  /* ---- Custom Comboboxes (Design Guide Section 2) ---- */
+  function initCombobox(container) {
+    const key = container.dataset.combobox;
+    const input = container.querySelector(".custom-dropdown-input");
+    const menu = container.querySelector(".dropdown-menu");
+    const hidden = $(key);
+    const emptyRow = menu.querySelector(".dropdown-empty");
+    const options = Array.from(menu.querySelectorAll(".dropdown-item"));
+    let committedValue = hidden.value;
+    let committedLabel = input.value;
+    let activeIdx = options.findIndex((o) => o.dataset.value === committedValue);
+
+    const visibleOptions = () => options.filter((o) => !o.hidden);
+
+    function setOpen(open) {
+      menu.classList.toggle("open", open);
+      input.setAttribute("aria-expanded", String(open));
+      if (!open) input.removeAttribute("aria-activedescendant");
+    }
+
+    function highlight(idx) {
+      const vis = visibleOptions();
+      options.forEach((o) => o.classList.remove("active"));
+      if (!vis.length) {
+        activeIdx = -1;
+        input.removeAttribute("aria-activedescendant");
+        return;
+      }
+      activeIdx = ((idx % vis.length) + vis.length) % vis.length;
+      const opt = vis[activeIdx];
+      opt.classList.add("active");
+      input.setAttribute("aria-activedescendant", opt.id);
+      opt.scrollIntoView({ block: "nearest" });
+    }
+
+    function commit(opt) {
+      const changed = hidden.value !== opt.dataset.value;
+      committedValue = opt.dataset.value;
+      committedLabel = opt.textContent.trim();
+      hidden.value = committedValue;
+      input.value = committedLabel;
+      options.forEach((o) => {
+        const sel = o === opt;
+        o.classList.toggle("selected", sel);
+        o.setAttribute("aria-selected", String(sel));
+        o.hidden = false;
+      });
+      emptyRow.hidden = true;
+      setOpen(false);
+      if (changed) hidden.dispatchEvent(new Event("change", { bubbles: true }));
+    }
+
+    function restore() {
+      input.value = committedLabel;
+      options.forEach((o) => { o.hidden = false; });
+      emptyRow.hidden = true;
+      setOpen(false);
+    }
+
+    function filter() {
+      const q = input.value.trim().toLowerCase();
+      let count = 0;
+      options.forEach((o) => {
+        const match = !q || o.textContent.trim().toLowerCase().includes(q);
+        o.hidden = !match;
+        if (match) count += 1;
+      });
+      emptyRow.hidden = count > 0;
+      $("sr-status").textContent = count ? `${count} options available` : "No matching options";
+      setOpen(true);
+      highlight(0);
+    }
+
+    input.addEventListener("focus", () => {
+      options.forEach((o) => { o.hidden = false; });
+      emptyRow.hidden = true;
+      setOpen(true);
+      const selIdx = options.findIndex((o) => o.dataset.value === committedValue);
+      highlight(selIdx >= 0 ? selIdx : 0);
+    });
+    input.addEventListener("click", () => {
+      if (!menu.classList.contains("open")) {
+        options.forEach((o) => { o.hidden = false; });
+        emptyRow.hidden = true;
+        setOpen(true);
+      }
+    });
+    input.addEventListener("input", filter);
+    input.addEventListener("keydown", (e) => {
+      const vis = visibleOptions();
+      if (e.key === "ArrowDown") { e.preventDefault(); if (!menu.classList.contains("open")) setOpen(true); highlight(activeIdx + 1); }
+      else if (e.key === "ArrowUp") { e.preventDefault(); if (!menu.classList.contains("open")) setOpen(true); highlight(activeIdx - 1); }
+      else if (e.key === "Enter" && menu.classList.contains("open")) {
+        e.preventDefault();
+        if (vis[activeIdx]) commit(vis[activeIdx]);
+      } else if (e.key === "Escape") {
+        e.preventDefault();
+        restore();
+      } else if (e.key === "Tab") {
+        restore();
+      }
+    });
+    menu.addEventListener("mousedown", (e) => {
+      const item = e.target.closest(".dropdown-item");
+      if (item) { e.preventDefault(); commit(item); }
+    });
+    document.addEventListener("mousedown", (e) => {
+      if (!container.contains(e.target) && menu.classList.contains("open")) restore();
+    });
+  }
+
+  document.querySelectorAll("[data-combobox]").forEach(initCombobox);
+
+  $("al-days").addEventListener("change", () => {
+    $("al-days-custom-wrap").hidden = $("al-days").value !== "custom";
+  });
+
+  /* ---- Volume Slider (Design Guide Section 4) ---- */
+  const volSlider = $("vol-slider");
+  const volOutput = $("vol-output");
+  function syncVolSlider() {
+    const val = Number(volSlider.value);
+    const pct = ((val - Number(volSlider.min)) / (Number(volSlider.max) - Number(volSlider.min))) * 100;
+    volSlider.style.setProperty("--range-progress", `${pct}%`);
+    volSlider.setAttribute("aria-valuetext", `Level ${val} of 50`);
+    volOutput.textContent = String(val);
+  }
+  volSlider.addEventListener("input", syncVolSlider);
+  syncVolSlider();
+
+  /* ---- Copyable Metadata Tag (Design Guide Section 5) ---- */
+  $("copy-tv-ip").addEventListener("click", async (e) => {
+    const btn = e.currentTarget;
+    const text = btn.dataset.copy;
+    try {
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(text);
+      } else {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand("copy");
+        ta.remove();
+        btn.focus({ preventScroll: true });
+      }
+      btn.classList.add("is-copied");
+      setTimeout(() => btn.classList.remove("is-copied"), 1600);
+      showToast("Copied to clipboard", "good");
+    } catch {
+      showToast("Could not copy to clipboard", "danger");
+    }
+  });
+
+  /* ---- Tabs + Roving Tabindex + Touch Swipe (Design Guide Section 10) ---- */
+  const tabBtns = Array.from(document.querySelectorAll(".tab-btn"));
+  const tabViewport = $("tab-viewport");
+
+  function selectTab(name, focusTab = false) {
+    if (!TABS.includes(name)) return;
+    activeTab = name;
+    tabBtns.forEach((btn) => {
+      const selected = btn.dataset.tab === name;
+      btn.setAttribute("aria-selected", String(selected));
+      btn.tabIndex = selected ? 0 : -1;
+      const panel = $(btn.getAttribute("aria-controls"));
+      if (panel) {
+        panel.hidden = !selected;
+        panel.inert = false;
+        panel.removeAttribute("aria-hidden");
+        panel.classList.remove("is-swipe-preview");
+        panel.style.transform = "";
+      }
+      if (selected && focusTab) btn.focus();
+    });
+    tabViewport.classList.remove("is-sliding", "is-settling");
+    tabViewport.style.height = "";
+  }
+
+  tabBtns.forEach((btn, idx) => {
+    btn.addEventListener("click", () => selectTab(btn.dataset.tab));
+    btn.addEventListener("keydown", (e) => {
+      if (e.key === "ArrowRight") { e.preventDefault(); selectTab(TABS[(idx + 1) % TABS.length], true); }
+      else if (e.key === "ArrowLeft") { e.preventDefault(); selectTab(TABS[(idx - 1 + TABS.length) % TABS.length], true); }
+      else if (e.key === "Home") { e.preventDefault(); selectTab(TABS[0], true); }
+      else if (e.key === "End") { e.preventDefault(); selectTab(TABS[TABS.length - 1], true); }
+    });
+  });
+
+  // Touch swipe on tab panels (Design Guide Section 10)
+  let swipe = null;
+  const reducedMotion = () => window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+  function resetSwipe() {
+    if (!swipe) return;
+    selectTab(activeTab);
+    swipe = null;
+  }
+
+  tabViewport.addEventListener("touchstart", (e) => {
+    if (e.touches.length !== 1) return;
+    if (e.target.closest("input, button, .table-wrap, .dropdown-menu")) return;
+    const t = e.touches[0];
+    swipe = { x0: t.clientX, y0: t.clientY, locked: null, dx: 0, neighbor: null, dir: 0 };
+  }, { passive: true });
+
+  tabViewport.addEventListener("touchmove", (e) => {
+    if (!swipe || e.touches.length !== 1) return;
+    const t = e.touches[0];
+    const dx = t.clientX - swipe.x0;
+    const dy = t.clientY - swipe.y0;
+    if (!swipe.locked) {
+      if (Math.abs(dx) < 10 && Math.abs(dy) < 10) return;
+      swipe.locked = Math.abs(dx) >= Math.abs(dy) * 1.5 ? "h" : "v";
+      if (swipe.locked === "v") { swipe = null; return; }
+    }
+    e.preventDefault();
+    const curIdx = TABS.indexOf(activeTab);
+    const dir = dx < 0 ? 1 : -1;
+    const nextIdx = curIdx + dir;
+    const curPanel = $(`panel-${activeTab}`);
+    const width = tabViewport.clientWidth;
+    const gap = 16;
+
+    if (!swipe.started) {
+      swipe.started = true;
+      tabViewport.style.height = `${curPanel.offsetHeight}px`;
+      tabViewport.classList.add("is-sliding");
+    }
+
+    let clamped = dx;
+    if (nextIdx < 0 || nextIdx >= TABS.length) {
+      clamped = dx * 0.25;
+      if (swipe.neighbor) {
+        swipe.neighbor.hidden = true;
+        swipe.neighbor.classList.remove("is-swipe-preview");
+        swipe.neighbor.style.transform = "";
+        swipe.neighbor = null;
+      }
+    } else {
+      const nextPanel = $(`panel-${TABS[nextIdx]}`);
+      if (swipe.neighbor && swipe.neighbor !== nextPanel) {
+        swipe.neighbor.hidden = true;
+        swipe.neighbor.classList.remove("is-swipe-preview");
+        swipe.neighbor.style.transform = "";
+      }
+      swipe.neighbor = nextPanel;
+      swipe.dir = dir;
+      nextPanel.hidden = false;
+      nextPanel.inert = true;
+      nextPanel.setAttribute("aria-hidden", "true");
+      nextPanel.classList.add("is-swipe-preview");
+      const maxTravel = width + gap;
+      clamped = Math.max(-maxTravel, Math.min(maxTravel, dx));
+      nextPanel.style.transform = `translateX(${clamped + dir * (width + gap)}px)`;
+    }
+    swipe.dx = clamped;
+    curPanel.style.transform = `translateX(${clamped}px)`;
+  }, { passive: false });
+
+  tabViewport.addEventListener("touchend", () => {
+    if (!swipe || !swipe.started) { swipe = null; return; }
+    const curIdx = TABS.indexOf(activeTab);
+    const shouldAdvance = swipe.neighbor && Math.abs(swipe.dx) >= 48;
+    const targetName = shouldAdvance ? TABS[curIdx + swipe.dir] : activeTab;
+    const curPanel = $(`panel-${activeTab}`);
+    const width = tabViewport.clientWidth + 16;
+
+    if (reducedMotion()) {
+      selectTab(targetName);
+      swipe = null;
+      return;
+    }
+    tabViewport.classList.add("is-settling");
+    if (shouldAdvance) {
+      curPanel.style.transform = `translateX(${-swipe.dir * width}px)`;
+      swipe.neighbor.style.transform = "translateX(0)";
+      tabViewport.style.height = `${swipe.neighbor.offsetHeight}px`;
+    } else {
+      curPanel.style.transform = "translateX(0)";
+      if (swipe.neighbor) swipe.neighbor.style.transform = `translateX(${swipe.dir * width}px)`;
+    }
+    setTimeout(() => { selectTab(targetName); swipe = null; }, 220);
+  });
+  tabViewport.addEventListener("touchcancel", resetSwipe);
+  window.addEventListener("resize", resetSwipe);
+
+  /* ---- Spotlight Command Palette & Shortcuts (Foundations) ---- */
+  const spotlightDialog = $("spotlight-dialog");
+  const spotlightInput = $("spotlight-input");
+  const spotlightList = $("spotlight-list");
+  let spotlightMode = "commands";
+  let spotlightIdx = 0;
+
+  const COMMANDS = [
+    { id: "jump", label: "Jump to…", keys: [ALT_LABEL, "J"], ariaKey: "Alt+J", run: () => openSpotlight("destinations", $("spotlight-launcher")) },
+    { id: "power-on", label: "Power TV on", keys: [ALT_LABEL, "Shift", "O"], ariaKey: "Alt+Shift+O", run: () => api("/api/power", { action: "on" }) },
+    { id: "power-off", label: "Power TV off", keys: [ALT_LABEL, "Shift", "X"], ariaKey: "Alt+Shift+X", run: () => api("/api/power", { action: "off" }) },
+    { id: "hdmi1", label: "Switch to Computer (HDMI 1)", keys: [ALT_LABEL, "Shift", "C"], ariaKey: "Alt+Shift+C", run: () => api("/api/app", { target: "hdmi1" }) },
+    { id: "theme", label: "Toggle theme", keys: [ALT_LABEL, "Shift", "T"], ariaKey: "Alt+Shift+T", run: toggleTheme },
+    { id: "shortcuts", label: "Keyboard shortcuts", keys: [ALT_LABEL, "/"], ariaKey: "Alt+/", run: () => openShortcuts($("spotlight-launcher")) },
+  ];
+
+  const DESTINATIONS = [
+    { id: "dest-remote", label: "01 Remote", keys: [ALT_LABEL, "1"], ariaKey: "Alt+1", run: () => selectTab("remote", true) },
+    { id: "dest-media", label: "02 Media & Presets", keys: [ALT_LABEL, "2"], ariaKey: "Alt+2", run: () => selectTab("media", true) },
+    { id: "dest-alarms", label: "03 Alarms", keys: [ALT_LABEL, "3"], ariaKey: "Alt+3", run: () => selectTab("alarms", true) },
+    { id: "dest-timers", label: "04 Timers", keys: [ALT_LABEL, "4"], ariaKey: "Alt+4", run: () => selectTab("timers", true) },
+  ];
+
+  function currentSpotlightItems() {
+    const src = spotlightMode === "destinations" ? DESTINATIONS : COMMANDS;
+    const q = spotlightInput.value.trim().toLowerCase();
+    return q ? src.filter((x) => x.label.toLowerCase().includes(q)) : src;
+  }
+
+  function renderSpotlight() {
+    const items = currentSpotlightItems();
+    spotlightList.replaceChildren();
+    if (!items.length) {
+      const li = document.createElement("li");
+      li.className = "spotlight-empty";
+      li.textContent = spotlightMode === "destinations" ? "No matching sections" : "No matching commands";
+      spotlightList.appendChild(li);
+      spotlightInput.removeAttribute("aria-activedescendant");
+      return;
+    }
+    spotlightIdx = Math.max(0, Math.min(spotlightIdx, items.length - 1));
+    items.forEach((item, i) => {
+      const li = document.createElement("li");
+      li.className = "spotlight-option";
+      li.id = `spot-${item.id}`;
+      li.setAttribute("role", "option");
+      li.setAttribute("aria-selected", String(i === spotlightIdx));
+      li.setAttribute("aria-keyshortcuts", item.ariaKey);
+      const lbl = document.createElement("span");
+      lbl.textContent = item.label;
+      const keys = document.createElement("span");
+      keys.className = "spotlight-keys";
+      keys.setAttribute("aria-hidden", "true");
+      item.keys.forEach((k) => {
+        const kbd = document.createElement("kbd");
+        kbd.textContent = k;
+        keys.appendChild(kbd);
+      });
+      li.append(lbl, keys);
+      li.addEventListener("mousedown", (e) => {
+        e.preventDefault();
+        executeSpotlightItem(item);
+      });
+      spotlightList.appendChild(li);
+    });
+    spotlightInput.setAttribute("aria-activedescendant", `spot-${items[spotlightIdx].id}`);
+  }
+
+  function executeSpotlightItem(item) {
+    if (item.id === "jump") {
+      spotlightMode = "destinations";
+      spotlightInput.value = "";
+      spotlightInput.placeholder = "Jump to a section";
+      spotlightInput.setAttribute("aria-label", "Jump to a section");
+      spotlightList.setAttribute("aria-label", "Sections");
+      spotlightIdx = 0;
+      renderSpotlight();
+      spotlightInput.focus();
+      return;
+    }
+    closeModal(spotlightDialog);
+    item.run();
+  }
+
+  function openSpotlight(mode = "commands", invoker = null) {
+    spotlightMode = mode;
+    spotlightInput.value = "";
+    spotlightIdx = 0;
+    const isDest = mode === "destinations";
+    spotlightInput.placeholder = isDest ? "Jump to a section" : "Type a command…";
+    spotlightInput.setAttribute("aria-label", isDest ? "Jump to a section" : "Search commands");
+    spotlightList.setAttribute("aria-label", isDest ? "Sections" : "Commands");
+    if (!spotlightDialog.open) openModal(spotlightDialog, invoker || $("spotlight-launcher"));
+    renderSpotlight();
+    spotlightInput.focus();
+  }
+
+  function openShortcuts(invoker) {
+    const list = $("shortcuts-list");
+    list.replaceChildren();
+    const rows = [
+      ["Open search and commands", [[IS_MAC ? "⌘" : "Ctrl", "K"], ["Ctrl", "Space"]]],
+      ...COMMANDS.map((c) => [c.label, [c.keys]]),
+      ...DESTINATIONS.map((d) => [`Jump to ${d.label}`, [d.keys]]),
+    ];
+    for (const [label, combos] of rows) {
+      const li = document.createElement("li");
+      li.className = "shortcut-row";
+      const lbl = document.createElement("span");
+      lbl.textContent = label;
+      const right = document.createElement("span");
+      right.className = "spotlight-keys";
+      combos.forEach((combo, ci) => {
+        if (ci > 0) {
+          const sep = document.createElement("span");
+          sep.style.margin = "0 4px";
+          sep.style.color = "var(--muted)";
+          sep.textContent = "/";
+          right.appendChild(sep);
+        }
+        combo.forEach((k) => {
+          const kbd = document.createElement("kbd");
+          kbd.textContent = k;
+          right.appendChild(kbd);
+        });
+      });
+      li.append(lbl, right);
+      list.appendChild(li);
+    }
+    openModal($("shortcuts-dialog"), invoker);
+  }
+
+  $("spotlight-launcher").addEventListener("click", (e) => openSpotlight("commands", e.currentTarget));
+  $("theme-toggle").addEventListener("click", toggleTheme);
+
+  spotlightInput.addEventListener("input", () => { spotlightIdx = 0; renderSpotlight(); });
+  spotlightInput.addEventListener("keydown", (e) => {
+    const items = currentSpotlightItems();
+    if (e.key === "ArrowDown") { e.preventDefault(); spotlightIdx = (spotlightIdx + 1) % Math.max(1, items.length); renderSpotlight(); }
+    else if (e.key === "ArrowUp") { e.preventDefault(); spotlightIdx = (spotlightIdx - 1 + Math.max(1, items.length)) % Math.max(1, items.length); renderSpotlight(); }
+    else if (e.key === "Enter" && items[spotlightIdx]) { e.preventDefault(); executeSpotlightItem(items[spotlightIdx]); }
+  });
+
+  document.addEventListener("keydown", (e) => {
+    const inSpotlight = document.activeElement === spotlightInput;
+    const inField = !inSpotlight && (document.activeElement?.matches("input, textarea, select, [contenteditable]") || Boolean(document.querySelector("dialog[open]:not(#spotlight-dialog)")));
+
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") { e.preventDefault(); openSpotlight("commands"); return; }
+    if (e.ctrlKey && e.code === "Space") { e.preventDefault(); openSpotlight("commands"); return; }
+    if (inField) return;
+    if (e.altKey && !e.shiftKey && e.key.toLowerCase() === "j") { e.preventDefault(); openSpotlight("destinations"); }
+    else if (e.altKey && !e.shiftKey && e.key === "/") { e.preventDefault(); openShortcuts(); }
+    else if (e.altKey && e.shiftKey && e.key.toLowerCase() === "t") { e.preventDefault(); toggleTheme(); }
+    else if (e.altKey && e.shiftKey && e.key.toLowerCase() === "o") { e.preventDefault(); api("/api/power", { action: "on" }); }
+    else if (e.altKey && e.shiftKey && e.key.toLowerCase() === "x") { e.preventDefault(); api("/api/power", { action: "off" }); }
+    else if (e.altKey && e.shiftKey && e.key.toLowerCase() === "c") { e.preventDefault(); api("/api/app", { target: "hdmi1" }); }
+    else if (e.altKey && !e.shiftKey && ["1", "2", "3", "4"].includes(e.key)) { e.preventDefault(); selectTab(TABS[Number(e.key) - 1], true); }
+  });
+
+  /* ---- Delegated Control Actions (Zero Inline Handlers!) ---- */
+  document.addEventListener("click", (e) => {
+    const pBtn = e.target.closest("[data-power]");
+    if (pBtn) { api("/api/power", { action: pBtn.dataset.power }); return; }
+
+    const kBtn = e.target.closest("[data-key]");
+    if (kBtn) { api("/api/key", { key: kBtn.dataset.key, count: 1 }); return; }
+
+    const vBtn = e.target.closest("[data-vol-mode]");
+    if (vBtn) {
+      const mode = vBtn.dataset.volMode;
+      const body = mode === "mute" ? { mode } : { mode, value: Number(vBtn.dataset.volVal || 1) };
+      api("/api/volume", body);
+      return;
+    }
+
+    const aBtn = e.target.closest("[data-app]");
+    if (aBtn) { api("/api/app", { target: aBtn.dataset.app }); return; }
+
+    const sBtn = e.target.closest("[data-sleep]");
+    if (sBtn) { api("/api/timers", { name: "sleep", duration: sBtn.dataset.sleep, action: "off" }); return; }
+  });
+
+  $("btn-refresh").addEventListener("click", () => refresh(true));
+  $("btn-set-vol").addEventListener("click", (e) => {
+    const btn = e.currentTarget;
+    withButtonLoading(btn, "Applying…", () => api("/api/volume", { mode: "set", value: Number(volSlider.value) }));
+  });
+
+  /* ---- Forms ---- */
+  function optVol(id) {
+    const v = $(id).value.trim();
+    return v === "" ? null : Number(v);
+  }
+
+  $("form-type").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const val = $("tv-text").value.trim();
+    if (!val) { setFieldError("tv-text", "tv-text-err", "Enter text to send to the TV"); $("tv-text").focus(); return; }
+    api("/api/type", { text: val }).then(() => { $("tv-text").value = ""; });
+  });
+
+  $("form-spotify").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const target = $("sp-url").value.trim();
+    const btn = e.currentTarget.querySelector('button[type="submit"]');
+    withButtonLoading(btn, "Launching…", () => api("/api/spotify", { target, volume: optVol("media-vol") }));
+  });
+
+  $("form-youtube").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const target = $("yt-url").value.trim();
+    const btn = e.currentTarget.querySelector('button[type="submit"]');
+    withButtonLoading(btn, "Launching…", () => api("/api/youtube", { target, volume: optVol("media-vol") }));
+  });
+
+  $("form-preset").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const name = $("pr-name").value.trim();
+    const target = $("pr-target").value.trim();
+    if (!name) { setFieldError("pr-name", "pr-name-err", "Enter a preset name"); $("pr-name").focus(); return; }
+    if (!target) { setFieldError("pr-target", "pr-target-err", "Enter a URL, URI, or app ID"); $("pr-target").focus(); return; }
+    const btn = e.currentTarget.querySelector('button[type="submit"]');
+    withButtonLoading(btn, "Saving…", () =>
+      api("/api/presets", { name, action: $("pr-action").value, target, volume: optVol("pr-vol") }).then(() => {
+        $("pr-name").value = "";
+        $("pr-target").value = "";
+        $("pr-vol").value = "";
+      })
+    );
+  });
+
+  $("form-alarm").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const name = $("al-name").value.trim();
+    const timeVal = $("al-time").value.trim();
+    if (!name) { setFieldError("al-name", "al-name-err", "Enter an alarm name"); $("al-name").focus(); return; }
+    if (!timeVal) { setFieldError("al-time", "al-time-err", "Choose an alarm time"); $("al-time").focus(); return; }
+    const days = $("al-days").value === "custom" ? $("al-days-custom").value.trim() : $("al-days").value;
+    const btn = e.currentTarget.querySelector('button[type="submit"]');
+    withButtonLoading(btn, "Saving…", () =>
+      api("/api/alarms", {
+        name, time: timeVal, days, action: $("al-action").value,
+        target: $("al-target").value.trim(), volume: optVol("al-vol"),
+      }).then(() => { $("al-name").value = ""; })
+    );
+  });
+
+  $("form-timer").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const name = $("tm-name").value.trim();
+    const duration = $("tm-dur").value.trim();
+    if (!name) { setFieldError("tm-name", "tm-name-err", "Enter a timer name"); $("tm-name").focus(); return; }
+    if (!duration) { setFieldError("tm-dur", "tm-dur-err", "Enter a duration like 30m or 1h"); $("tm-dur").focus(); return; }
+    const btn = e.currentTarget.querySelector('button[type="submit"]');
+    withButtonLoading(btn, "Starting…", () =>
+      api("/api/timers", {
+        name, duration, action: $("tm-action").value,
+        target: $("tm-target").value.trim(), volume: optVol("tm-vol"),
+      })
+    );
+  });
+
+  $("form-rename").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const next = $("rename-input").value.trim();
+    if (!next) { setFieldError("rename-input", "rename-input-err", "Enter a new alarm name"); $("rename-input").focus(); return; }
+    const btn = e.currentTarget.querySelector('button[type="submit"]');
+    withButtonLoading(btn, "Saving…", () =>
+      api(`/api/alarms/${encodeURIComponent(renameSlug)}`, { name: next }, "PATCH").then(() => closeModal($("rename-dialog")))
+    );
+  });
+
+  /* ---- Safe DOM Rendering (Zero innerHTML with Untrusted Data) ---- */
+  function render(s) {
+    state = s;
+    $("server-clock").textContent = (s.time || "").slice(11) || "--:--:--";
+    const badge = $("power-badge");
+    if (s.tv && s.tv.reachable) {
+      $("tv-name").textContent = s.tv.name || "Hisense Roku TV";
+      const pm = s.tv.power_mode || "Unknown";
+      badge.textContent = pm;
+      badge.className = "badge " + (pm === "PowerOn" ? "badge-good" : "badge-caution");
+      $("metric-app").textContent = (s.tv.active_app && s.tv.active_app.name) || "Home";
+      const pl = s.tv.player || {};
+      $("metric-player").textContent = (pl.state === "play" || pl.state === "pause")
+        ? `${pl.state} ${fmtDuration((pl.position_ms || 0) / 1000)}`
+        : (pl.state === "close" ? "Idle" : (pl.state || "Idle"));
+    } else {
+      badge.textContent = "Unreachable";
+      badge.className = "badge badge-danger";
+      $("metric-app").textContent = "—";
+      $("metric-player").textContent = "Offline";
+    }
+
+    const alarms = s.alarms || [];
+    const timers = s.timers || [];
+    const presets = s.presets || [];
+    $("metric-scheduled").textContent = `${alarms.filter((a) => a.enabled).length} / ${timers.length}`;
+    $("alarm-count").textContent = alarms.length ? `(${alarms.length})` : "";
+    $("timer-count").textContent = timers.length ? `(${timers.length})` : "";
+
+    // Installed Apps
+    const appsList = $("apps-list");
+    appsList.replaceChildren();
+    for (const a of s.apps || []) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "btn btn-secondary";
+      btn.dataset.app = a.id;
+      btn.textContent = a.name;
+      appsList.appendChild(btn);
+    }
+
+    // Presets
+    const prList = $("presets-list");
+    prList.replaceChildren();
+    if (!presets.length) {
+      const empty = document.createElement("div");
+      empty.className = "empty-state";
+      empty.textContent = "No presets saved yet.";
+      prList.appendChild(empty);
+    } else {
+      for (const p of presets) {
+        const row = document.createElement("div");
+        row.className = "record-row";
+        const main = document.createElement("div");
+        main.className = "record-main";
+        const title = document.createElement("div");
+        title.className = "record-title";
+        title.textContent = p.name;
+        const meta = document.createElement("div");
+        meta.className = "record-mono";
+        meta.textContent = `${p.action} · ${p.target}` + (p.volume != null ? ` · vol ${p.volume}` : "");
+        main.append(title, meta);
+
+        const actions = document.createElement("div");
+        actions.className = "row-wrap";
+        const playBtn = document.createElement("button");
+        playBtn.type = "button";
+        playBtn.className = "btn btn-primary";
+        playBtn.textContent = "Play";
+        playBtn.addEventListener("click", () => withButtonLoading(playBtn, "Playing…", () => api(`/api/presets/${encodeURIComponent(p.slug)}/run`, {})));
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "btn btn-danger";
+        delBtn.textContent = "Delete";
+        delBtn.addEventListener("click", () => api(`/api/presets/${encodeURIComponent(p.slug)}`, null, "DELETE"));
+        actions.append(playBtn, delBtn);
+        row.append(main, actions);
+        prList.appendChild(row);
+      }
+    }
+
+    // Alarms (with Design Guide Section 4 Switches + native Rename Dialog)
+    const alList = $("alarms-list");
+    alList.replaceChildren();
+    if (!alarms.length) {
+      const empty = document.createElement("div");
+      empty.className = "empty-state";
+      empty.textContent = "No alarms configured yet.";
+      alList.appendChild(empty);
+    } else {
+      for (const a of alarms) {
+        const row = document.createElement("div");
+        row.className = "record-row";
+
+        const main = document.createElement("div");
+        main.className = "record-main";
+
+        const titleRow = document.createElement("div");
+        titleRow.className = "record-title";
+        const switchLabel = document.createElement("label");
+        switchLabel.className = "control-row";
+        const cb = document.createElement("input");
+        cb.type = "checkbox";
+        cb.className = "switch-input";
+        cb.setAttribute("role", "switch");
+        cb.checked = Boolean(a.enabled);
+        cb.setAttribute("aria-label", `Enable alarm ${a.name}`);
+        cb.addEventListener("change", () => api(`/api/alarms/${encodeURIComponent(a.slug)}`, { enabled: cb.checked }, "PATCH"));
+        const track = document.createElement("span");
+        track.className = "switch-track";
+        const thumb = document.createElement("span");
+        thumb.className = "switch-thumb";
+        track.appendChild(thumb);
+        const nameSpan = document.createElement("span");
+        nameSpan.textContent = a.name;
+        switchLabel.append(cb, track, nameSpan);
+
+        const stBadge = document.createElement("span");
+        stBadge.className = "badge " + (a.enabled ? "badge-good" : "badge-nominal");
+        stBadge.textContent = a.enabled ? "Enabled" : "Paused";
+        titleRow.append(switchLabel, stBadge);
+
+        const meta = document.createElement("div");
+        meta.className = "record-mono";
+        meta.textContent = `${a.days} @ ${a.time} · ${a.action}` + (a.target ? ` ${a.target}` : "") + (a.volume != null ? ` · vol ${a.volume}` : "");
+        main.append(titleRow, meta);
+        if (a.next_trigger) {
+          const nxt = document.createElement("div");
+          nxt.className = "record-meta";
+          nxt.textContent = `Next: ${a.next_trigger}`;
+          main.appendChild(nxt);
+        }
+
+        const actions = document.createElement("div");
+        actions.className = "row-wrap";
+        const testBtn = document.createElement("button");
+        testBtn.type = "button";
+        testBtn.className = "btn btn-secondary";
+        testBtn.textContent = "Test";
+        testBtn.addEventListener("click", () => withButtonLoading(testBtn, "Testing…", () => api(`/api/alarms/${encodeURIComponent(a.slug)}/test`, {})));
+        const renBtn = document.createElement("button");
+        renBtn.type = "button";
+        renBtn.className = "btn btn-quiet";
+        renBtn.textContent = "Rename";
+        renBtn.addEventListener("click", () => {
+          renameSlug = a.slug;
+          $("rename-input").value = a.name;
+          setFieldError("rename-input", "rename-input-err", "");
+          openModal($("rename-dialog"), renBtn);
+          $("rename-input").select();
+        });
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "btn btn-danger";
+        delBtn.textContent = "Delete";
+        delBtn.addEventListener("click", () => api(`/api/alarms/${encodeURIComponent(a.slug)}`, null, "DELETE"));
+        actions.append(testBtn, renBtn, delBtn);
+        row.append(main, actions);
+        alList.appendChild(row);
+      }
+    }
+
+    // Timers
+    const tmList = $("timers-list");
+    tmList.replaceChildren();
+    if (!timers.length) {
+      const empty = document.createElement("div");
+      empty.className = "empty-state";
+      empty.textContent = "No active countdown timers.";
+      tmList.appendChild(empty);
+    } else {
+      for (const t of timers) {
+        const row = document.createElement("div");
+        row.className = "record-row";
+        const main = document.createElement("div");
+        main.className = "record-main";
+        const title = document.createElement("div");
+        title.className = "record-title";
+        const nameEl = document.createElement("span");
+        nameEl.textContent = t.name;
+        const badgeEl = document.createElement("span");
+        badgeEl.className = "badge badge-caution";
+        badgeEl.textContent = `in ${fmtDuration(t.remaining_s)}`;
+        title.append(nameEl, badgeEl);
+        const meta = document.createElement("div");
+        meta.className = "record-mono";
+        meta.textContent = `Fires at ${(t.fire_at || "").slice(11, 19)} · ${t.action}` + (t.target ? ` ${t.target}` : "");
+        main.append(title, meta);
+
+        const cancelBtn = document.createElement("button");
+        cancelBtn.type = "button";
+        cancelBtn.className = "btn btn-danger";
+        cancelBtn.textContent = "Cancel";
+        cancelBtn.addEventListener("click", () => api(`/api/timers/${encodeURIComponent(t.slug)}`, null, "DELETE"));
+        row.append(main, cancelBtn);
+        tmList.appendChild(row);
+      }
+    }
+
+    // Activity table
+    const tbody = $("events-tbody");
+    tbody.replaceChildren();
+    const events = (s.events || []).slice(0, 8);
+    if (!events.length) {
+      const tr = document.createElement("tr");
+      const td = document.createElement("td");
+      td.colSpan = 3;
+      td.className = "empty-state";
+      td.textContent = "No recent activity.";
+      tr.appendChild(td);
+      tbody.appendChild(tr);
+    } else {
+      for (const ev of events) {
+        const tr = document.createElement("tr");
+        const tdSrc = document.createElement("td");
+        tdSrc.className = "record-mono";
+        tdSrc.textContent = ev.source;
+        const tdMsg = document.createElement("td");
+        tdMsg.textContent = ev.message;
+        if (!ev.ok) tdMsg.style.color = "var(--danger)";
+        const tdTime = document.createElement("td");
+        tdTime.className = "num";
+        const t = document.createElement("time");
+        t.dateTime = ev.time;
+        t.textContent = (ev.time || "").slice(11, 19);
+        tdTime.appendChild(t);
+        tr.append(tdSrc, tdMsg, tdTime);
+        tbody.appendChild(tr);
+      }
+    }
+  }
+
+  async function refresh(full = false) {
+    try {
+      const r = await fetch("/api/state" + (full ? "" : "?fast=1"), { headers: { Accept: "application/json" } });
+      const data = await r.json();
+      if (data.ok) render(data);
+    } catch {}
+  }
+
+  refresh(true);
+  setInterval(() => refresh(false), 5000);
+})();

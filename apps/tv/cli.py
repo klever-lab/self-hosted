@@ -3,16 +3,17 @@
 
 from __future__ import annotations
 
+import argparse
 import curses
 import datetime as dt
+import http.client
 import json
 import os
 import re
+import ssl
 import sys
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 from pathlib import Path
 
 
@@ -26,34 +27,67 @@ def resolve_api_base() -> str:
             host = cfg.get("hostnames", {}).get("tv", "tv")
             suffix = cfg.get("dns_suffix", "tail3a78b9.ts.net")
             return f"https://{host}.{suffix}"
-        except Exception:
+        except (OSError, json.JSONDecodeError):
             pass
     return "https://tv.tail3a78b9.ts.net"
 
 
-API_BASE = resolve_api_base()
+class APIClient:
+    """Keep-alive HTTP/HTTPS client using Python's standard library http.client."""
 
+    def __init__(self, base_url: str) -> None:
+        self.base_url = base_url.rstrip("/")
+        parsed = urllib.parse.urlsplit(self.base_url)
+        self.scheme = parsed.scheme or "https"
+        self.host = parsed.hostname or "tv.tail3a78b9.ts.net"
+        self.port = parsed.port or (443 if self.scheme == "https" else 80)
+        self.prefix = parsed.path.rstrip("/")
+        self._ssl_ctx = ssl.create_default_context() if self.scheme == "https" else None
+        self._conn: http.client.HTTPConnection | None = None
 
-def api_call(method: str, path: str, body: dict | None = None, timeout: float = 15.0) -> tuple[bool, dict]:
-    url = API_BASE + path
-    data = json.dumps(body).encode("utf-8") if body is not None else (b"{}" if method in ("POST", "PATCH") else None)
-    headers = {"Accept": "application/json"}
-    if data is not None:
-        headers["Content-Type"] = "application/json"
-    req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            payload = json.loads(resp.read().decode("utf-8"))
-            return bool(payload.get("ok", True)), payload
-    except urllib.error.HTTPError as e:
-        raw = e.read().decode("utf-8", errors="replace")
-        try:
-            payload = json.loads(raw)
-            return False, payload
-        except Exception:
-            return False, {"ok": False, "error": f"HTTP {e.code}: {raw.strip()}"}
-    except Exception as e:
-        return False, {"ok": False, "error": str(e)}
+    def _connect(self, timeout: float) -> http.client.HTTPConnection:
+        if self._conn is not None:
+            self._conn.timeout = timeout
+            return self._conn
+        if self.scheme == "https":
+            self._conn = http.client.HTTPSConnection(self.host, self.port, timeout=timeout, context=self._ssl_ctx)
+        else:
+            self._conn = http.client.HTTPConnection(self.host, self.port, timeout=timeout)
+        return self._conn
+
+    def close(self) -> None:
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            except OSError:
+                pass
+            self._conn = None
+
+    def call(self, method: str, path: str, body: dict | None = None, timeout: float = 15.0) -> tuple[bool, dict]:
+        payload_bytes = json.dumps(body).encode("utf-8") if body is not None else (b"{}" if method in ("POST", "PATCH") else None)
+        headers = {"Accept": "application/json", "Connection": "keep-alive"}
+        if payload_bytes is not None:
+            headers["Content-Type"] = "application/json"
+
+        for attempt in range(2):
+            try:
+                conn = self._connect(timeout)
+                conn.request(method, self.prefix + path, body=payload_bytes, headers=headers)
+                resp = conn.getresponse()
+                raw = resp.read().decode("utf-8", errors="replace")
+                try:
+                    data = json.loads(raw) if raw else {}
+                except json.JSONDecodeError:
+                    data = {"ok": False, "error": f"HTTP {resp.status}: {raw.strip()}"}
+                if resp.status >= 400 or data.get("ok") is False:
+                    return False, data
+                return True, data
+            except (http.client.HTTPException, OSError) as exc:
+                self.close()
+                if attempt == 0:
+                    continue
+                return False, {"ok": False, "error": str(exc)}
+        return False, {"ok": False, "error": "Request failed"}
 
 
 def fmt_mmss(ms: int) -> str:
@@ -73,8 +107,9 @@ def fmt_rem(sec: int) -> str:
 class TVApp:
     TABS = ["1 Remote", "2 Media & Presets", "3 Alarms", "4 Timers"]
 
-    def __init__(self, stdscr: curses.window) -> None:
+    def __init__(self, stdscr: curses.window, client: APIClient) -> None:
         self.stdscr = stdscr
+        self.client = client
         self.tab = 0
         self.tv: dict = {}
         self.apps: list[dict] = []
@@ -83,7 +118,7 @@ class TVApp:
         self.timers: list[dict] = []
         self.clock = ""
         self.sel = [0, 0, 0, 0]
-        self.toast = f"API: {API_BASE}"
+        self.toast = f"API: {client.base_url}"
         self.toast_err = False
         self.last_refresh = 0.0
 
@@ -91,8 +126,16 @@ class TVApp:
         self.toast = msg
         self.toast_err = err
 
+    def send(self, method: str, path: str, body: dict | None = None, *, timeout: float = 15.0,
+             refresh: bool = True, label: str = "") -> bool:
+        ok, data = self.client.call(method, path, body, timeout=timeout)
+        self.set_toast((label or data.get("message", "OK")) if ok else str(data.get("error", "Request failed")), err=not ok)
+        if refresh and ok:
+            self.refresh()
+        return ok
+
     def refresh(self, full: bool = False) -> None:
-        ok, data = api_call("GET", "/api/state" + ("" if full else "?fast=1"), timeout=8.0)
+        ok, data = self.client.call("GET", "/api/state" + ("" if full else "?fast=1"), timeout=8.0)
         if ok:
             self.tv = data.get("tv", {})
             if data.get("apps"):
@@ -106,19 +149,13 @@ class TVApp:
         self.last_refresh = time.monotonic()
 
     def quick_key(self, roku_key: str, label: str = "") -> None:
-        ok, data = api_call("POST", "/api/key", {"key": roku_key, "count": 1}, timeout=5.0)
-        if ok:
-            self.set_toast(label or data.get("message", f"Sent {roku_key}"))
-        else:
-            self.set_toast(f"Key failed: {data.get('error')}", err=True)
+        self.send("POST", "/api/key", {"key": roku_key, "count": 1}, timeout=5.0, refresh=False, label=label)
 
     def prompt_input(self, title: str, default: str = "", hint: str = "") -> str | None:
         h, w = self.stdscr.getmaxyx()
         bw = min(max(50, w - 8), 86)
         bh = 7 if hint else 6
-        y0 = max(1, (h - bh) // 2)
-        x0 = max(1, (w - bw) // 2)
-        win = curses.newwin(bh, bw, y0, x0)
+        win = curses.newwin(bh, bw, max(1, (h - bh) // 2), max(1, (w - bw) // 2))
         win.keypad(True)
         win.bkgd(" ", curses.color_pair(1))
         buf = list(default)
@@ -135,8 +172,7 @@ class TVApp:
                 field_w = bw - 6
                 text = "".join(buf)
                 offset = max(0, pos - field_w + 1)
-                visible = text[offset:offset + field_w]
-                win.addnstr(field_y, 2, "> " + visible.ljust(field_w), bw - 4, curses.color_pair(6))
+                win.addnstr(field_y, 2, "> " + text[offset:offset + field_w].ljust(field_w), bw - 4, curses.color_pair(6))
                 win.addnstr(bh - 1, 2, " Enter: confirm | Esc: cancel ", bw - 4, curses.color_pair(5))
                 win.move(field_y, 4 + (pos - offset))
                 win.refresh()
@@ -149,9 +185,8 @@ class TVApp:
                     if pos > 0:
                         buf.pop(pos - 1)
                         pos -= 1
-                elif ch == curses.KEY_DC:
-                    if pos < len(buf):
-                        buf.pop(pos)
+                elif ch == curses.KEY_DC and pos < len(buf):
+                    buf.pop(pos)
                 elif ch == curses.KEY_LEFT:
                     pos = max(0, pos - 1)
                 elif ch == curses.KEY_RIGHT:
@@ -173,9 +208,7 @@ class TVApp:
         h, w = self.stdscr.getmaxyx()
         bw = min(max(44, w - 12), 72)
         bh = min(len(options) + 5, h - 4)
-        y0 = max(1, (h - bh) // 2)
-        x0 = max(1, (w - bw) // 2)
-        win = curses.newwin(bh, bw, y0, x0)
+        win = curses.newwin(bh, bw, max(1, (h - bh) // 2), max(1, (w - bw) // 2))
         win.keypad(True)
         win.bkgd(" ", curses.color_pair(1))
         idx = 0
@@ -188,8 +221,7 @@ class TVApp:
             for i, (_, label) in enumerate(options[start:start + max_vis]):
                 row = start + i
                 attr = curses.color_pair(6) | curses.A_BOLD if row == idx else curses.color_pair(1)
-                prefix = "▸ " if row == idx else "  "
-                win.addnstr(2 + i, 2, (prefix + label).ljust(bw - 4), bw - 4, attr)
+                win.addnstr(2 + i, 2, (("▸ " if row == idx else "  ") + label).ljust(bw - 4), bw - 4, attr)
             win.addnstr(bh - 1, 2, " ↑/↓ move | Enter select | Esc cancel ", bw - 4, curses.color_pair(5))
             win.refresh()
             ch = win.getch()
@@ -231,8 +263,7 @@ class TVApp:
             info2 = f"App: {app_name}   |   Player: {p_state}{p_pos}   |   Alarms: {len(self.alarms)}   |   Timers: {len(self.timers)}"
             self.stdscr.addnstr(2, 2, info2, w - 4, curses.color_pair(5))
         else:
-            err = self.tv.get("error", "Connecting...")
-            self.stdscr.addnstr(1, 2, f"TV status unavailable: {err}", w - 4, curses.color_pair(7))
+            self.stdscr.addnstr(1, 2, f"TV status unavailable: {self.tv.get('error', 'Connecting...')}", w - 4, curses.color_pair(7))
 
         tx = 2
         for i, name in enumerate(self.TABS):
@@ -243,20 +274,11 @@ class TVApp:
         self.stdscr.hline(5, 1, curses.ACS_HLINE, w - 2)
 
         body_top, body_bot = 6, h - 3
-        if self.tab == 0:
-            self._draw_remote(body_top, body_bot, w)
-        elif self.tab == 1:
-            self._draw_media(body_top, body_bot, w)
-        elif self.tab == 2:
-            self._draw_alarms(body_top, body_bot, w)
-        elif self.tab == 3:
-            self._draw_timers(body_top, body_bot, w)
+        [self._draw_remote, self._draw_media, self._draw_alarms, self._draw_timers][self.tab](body_top, body_bot, w)
 
         self.stdscr.hline(h - 3, 1, curses.ACS_HLINE, w - 2)
-        t_attr = curses.color_pair(7) if self.toast_err else curses.color_pair(3)
-        self.stdscr.addnstr(h - 2, 2, self.toast, w - 4, t_attr)
-        foot = f"Tabs: 1-4 / Tab | r: Refresh | q: Quit | Web: {API_BASE}"
-        self.stdscr.addnstr(h - 1, 2, foot, w - 4, curses.color_pair(5))
+        self.stdscr.addnstr(h - 2, 2, self.toast, w - 4, curses.color_pair(7) if self.toast_err else curses.color_pair(3))
+        self.stdscr.addnstr(h - 1, 2, f"Tabs: 1-4 / Tab | r: Refresh | q: Quit | Web: {self.client.base_url}", w - 4, curses.color_pair(5))
         self.stdscr.refresh()
 
     def _draw_remote(self, top: int, bot: int, w: int) -> None:
@@ -275,11 +297,9 @@ class TVApp:
             ("  [a] Browse All Installed Apps...", False),
         ]
         for idx, (text, heading) in enumerate(lines):
-            y = top + idx
-            if y >= bot:
+            if top + idx >= bot:
                 break
-            attr = (curses.color_pair(2) | curses.A_BOLD) if heading else curses.color_pair(1)
-            self.stdscr.addnstr(y, 2, text, w - 4, attr)
+            self.stdscr.addnstr(top + idx, 2, text, w - 4, (curses.color_pair(2) | curses.A_BOLD) if heading else curses.color_pair(1))
 
     def _draw_media(self, top: int, bot: int, w: int) -> None:
         self.stdscr.addnstr(top, 2, "SAVED PRESETS  (Enter: Play | s: Play Spotify URL | y: Play YouTube URL | a: Add | d: Delete)", w - 4, curses.color_pair(2) | curses.A_BOLD)
@@ -288,13 +308,11 @@ class TVApp:
             return
         self.sel[1] = max(0, min(self.sel[1], len(self.presets) - 1))
         for i, p in enumerate(self.presets):
-            y = top + 2 + i
-            if y >= bot:
+            if top + 2 + i >= bot:
                 break
             vol = f" vol={p['volume']}" if p.get("volume") is not None else ""
             line = f"{'▸ ' if i == self.sel[1] else '  '}{p['name']:<22}  {p['action']:<8}  {p['target']}{vol}"
-            attr = (curses.color_pair(6) | curses.A_BOLD) if i == self.sel[1] else curses.color_pair(1)
-            self.stdscr.addnstr(y, 2, line, w - 4, attr)
+            self.stdscr.addnstr(top + 2 + i, 2, line, w - 4, (curses.color_pair(6) | curses.A_BOLD) if i == self.sel[1] else curses.color_pair(1))
 
     def _draw_alarms(self, top: int, bot: int, w: int) -> None:
         self.stdscr.addnstr(top, 2, "NAMED ALARMS  (n: New | e/Space: Toggle | t: Test now | R: Rename | d: Delete)", w - 4, curses.color_pair(2) | curses.A_BOLD)
@@ -303,8 +321,7 @@ class TVApp:
             return
         self.sel[2] = max(0, min(self.sel[2], len(self.alarms) - 1))
         for i, a in enumerate(self.alarms):
-            y = top + 2 + i
-            if y >= bot:
+            if top + 2 + i >= bot:
                 break
             state = "ON " if a.get("enabled") else "OFF"
             vol = f" v={a['volume']}" if a.get("volume") is not None else ""
@@ -312,7 +329,7 @@ class TVApp:
             nxt = f"  next: {a['next_trigger']}" if a.get("next_trigger") else ""
             line = f"{'▸ ' if i == self.sel[2] else '  '}[{state}] {a['name']:<16} {a['days']:<10} @ {a['time']}  {a['action']}{vol}{tgt}{nxt}"
             attr = (curses.color_pair(6) | curses.A_BOLD) if i == self.sel[2] else (curses.color_pair(3) if a.get("enabled") else curses.color_pair(5))
-            self.stdscr.addnstr(y, 2, line, w - 4, attr)
+            self.stdscr.addnstr(top + 2 + i, 2, line, w - 4, attr)
 
     def _draw_timers(self, top: int, bot: int, w: int) -> None:
         self.stdscr.addnstr(top, 2, "COUNTDOWN TIMERS  (z: Quick Sleep Timer | n: New Timer | d: Cancel)", w - 4, curses.color_pair(2) | curses.A_BOLD)
@@ -321,15 +338,11 @@ class TVApp:
             return
         self.sel[3] = max(0, min(self.sel[3], len(self.timers) - 1))
         for i, t in enumerate(self.timers):
-            y = top + 2 + i
-            if y >= bot:
+            if top + 2 + i >= bot:
                 break
-            rem = fmt_rem(t.get("remaining_s", 0))
-            at = t.get("fire_at", "")[11:19]
             tgt = f" {t['target']}" if t.get("target") else ""
-            line = f"{'▸ ' if i == self.sel[3] else '  '}{t['name']:<18} in {rem:<10} (at {at})  ->  {t['action']}{tgt}"
-            attr = (curses.color_pair(6) | curses.A_BOLD) if i == self.sel[3] else curses.color_pair(4)
-            self.stdscr.addnstr(y, 2, line, w - 4, attr)
+            line = f"{'▸ ' if i == self.sel[3] else '  '}{t['name']:<18} in {fmt_rem(t.get('remaining_s', 0)):<10} (at {t.get('fire_at', '')[11:19]})  ->  {t['action']}{tgt}"
+            self.stdscr.addnstr(top + 2 + i, 2, line, w - 4, (curses.color_pair(6) | curses.A_BOLD) if i == self.sel[3] else curses.color_pair(4))
 
     def wizard_new_alarm(self) -> None:
         name = self.prompt_input("Alarm Name", hint="e.g. Morning, Gym, Bedtime Off")
@@ -375,51 +388,40 @@ class TVApp:
             target = self.prompt_choice("Choose App / Input", opts) or ""
             if not target:
                 return
-        vol_str = ""
-        if action != "off":
-            vol_str = self.prompt_input("Volume (optional, 0-50)", default="", hint="Leave blank to keep current TV volume") or ""
-        payload = {
+        vol_str = (self.prompt_input("Volume (optional, 0-50)", default="", hint="Leave blank to keep current TV volume") or "") if action != "off" else ""
+        self.send("POST", "/api/alarms", {
             "name": name, "time": t_str, "days": days, "action": action,
             "target": target, "volume": int(vol_str) if vol_str.strip() else None,
-        }
-        ok, data = api_call("POST", "/api/alarms", payload)
-        self.set_toast(data.get("message") if ok else str(data.get("error")), err=not ok)
-        self.refresh()
+        })
 
     def wizard_new_timer(self, quick_sleep: bool = False) -> None:
         if quick_sleep:
             dur = self.prompt_input("Sleep Timer Duration (turns TV OFF)", default="30m", hint="e.g. 15m, 45m, 1h")
-            if not dur:
-                return
-            payload = {"name": "sleep", "duration": dur, "action": "off"}
-        else:
-            name = self.prompt_input("Timer Name", default="timer")
-            if not name:
-                return
-            dur = self.prompt_input("Fire In (duration)", default="30m", hint="e.g. 45s, 20m, 1h15m")
-            if not dur:
-                return
-            action = self.prompt_choice("Timer Action", [
-                ("off", "Turn TV Off (sleep timer)"),
-                ("spotify", "Play Spotify URL / URI"),
-                ("youtube", "Play YouTube URL / ID"),
-                ("app", "Launch App / HDMI 1"),
-                ("on", "Turn TV On"),
-            ])
-            if not action:
-                return
-            target = ""
-            if action == "spotify":
-                target = self.prompt_input("Spotify URL / URI") or ""
-            elif action == "youtube":
-                target = self.prompt_input("YouTube URL / ID") or ""
-            elif action == "app":
-                opts = [(a["id"], f"{a['name']} ({a['id']})") for a in self.apps]
-                target = self.prompt_choice("Choose App", opts) or ""
-            payload = {"name": name, "duration": dur, "action": action, "target": target}
-        ok, data = api_call("POST", "/api/timers", payload)
-        self.set_toast(data.get("message") if ok else str(data.get("error")), err=not ok)
-        self.refresh()
+            if dur:
+                self.send("POST", "/api/timers", {"name": "sleep", "duration": dur, "action": "off"})
+            return
+        name = self.prompt_input("Timer Name", default="timer")
+        if not name:
+            return
+        dur = self.prompt_input("Fire In (duration)", default="30m", hint="e.g. 45s, 20m, 1h15m")
+        if not dur:
+            return
+        action = self.prompt_choice("Timer Action", [
+            ("off", "Turn TV Off (sleep timer)"),
+            ("spotify", "Play Spotify URL / URI"),
+            ("youtube", "Play YouTube URL / ID"),
+            ("app", "Launch App / HDMI 1"),
+            ("on", "Turn TV On"),
+        ])
+        if not action:
+            return
+        target = ""
+        if action in ("spotify", "youtube"):
+            target = self.prompt_input(f"{action.title()} URL / ID") or ""
+        elif action == "app":
+            opts = [(a["id"], f"{a['name']} ({a['id']})") for a in self.apps]
+            target = self.prompt_choice("Choose App", opts) or ""
+        self.send("POST", "/api/timers", {"name": name, "duration": dur, "action": action, "target": target})
 
     def wizard_new_preset(self) -> None:
         name = self.prompt_input("Preset Name", hint="e.g. Chill Lofi, Morning Jazz")
@@ -436,25 +438,34 @@ class TVApp:
         if not target:
             return
         vol_str = self.prompt_input("Volume (optional, 0-50)", default="") or ""
-        payload = {"name": name, "action": action, "target": target, "volume": int(vol_str) if vol_str.strip() else None}
-        ok, data = api_call("POST", "/api/presets", payload)
-        self.set_toast(data.get("message") if ok else str(data.get("error")), err=not ok)
-        self.refresh()
+        self.send("POST", "/api/presets", {
+            "name": name, "action": action, "target": target,
+            "volume": int(vol_str) if vol_str.strip() else None,
+        })
 
     def run(self) -> None:
         curses.curs_set(0)
         curses.start_color()
         curses.use_default_colors()
-        curses.init_pair(1, -1, -1)
-        curses.init_pair(2, curses.COLOR_CYAN, -1)
-        curses.init_pair(3, curses.COLOR_GREEN, -1)
-        curses.init_pair(4, curses.COLOR_YELLOW, -1)
-        curses.init_pair(5, curses.COLOR_WHITE, -1)
-        curses.init_pair(6, curses.COLOR_BLACK, curses.COLOR_CYAN)
-        curses.init_pair(7, curses.COLOR_RED, -1)
+        for pair, fg, bg in ((1, -1, -1), (2, curses.COLOR_CYAN, -1), (3, curses.COLOR_GREEN, -1),
+                             (4, curses.COLOR_YELLOW, -1), (5, curses.COLOR_WHITE, -1),
+                             (6, curses.COLOR_BLACK, curses.COLOR_CYAN), (7, curses.COLOR_RED, -1)):
+            curses.init_pair(pair, fg, bg)
 
         self.stdscr.timeout(1000)
         self.refresh(full=True)
+
+        nav_keys = {
+            curses.KEY_UP: "Up", ord("k"): "Up",
+            curses.KEY_DOWN: "Down", ord("j"): "Down",
+            curses.KEY_LEFT: "Left", ord("h"): "Left",
+            curses.KEY_RIGHT: "Right", ord("l"): "Right",
+            10: "Select", 13: "Select", curses.KEY_ENTER: "Select",
+            curses.KEY_BACKSPACE: "Back", 127: "Back", 8: "Back",
+            ord("H"): "Home", ord(" "): "Play", ord("["): "Rev", ord("]"): "Fwd", ord("i"): "Info",
+            ord("+"): "VolumeUp", ord("="): "VolumeUp", ord("-"): "VolumeDown", ord("m"): "VolumeMute",
+        }
+        app_shortcuts = {ord("c"): "hdmi1", ord("s"): "spotify", ord("y"): "youtube", ord("f"): "jellyfin"}
 
         while True:
             if time.monotonic() - self.last_refresh > 4.0:
@@ -481,67 +492,29 @@ class TVApp:
 
             if self.tab == 0:
                 if ch == ord("o"):
-                    ok, d = api_call("POST", "/api/power", {"action": "on"})
-                    self.set_toast(d.get("message") if ok else str(d.get("error")), err=not ok)
-                    self.refresh()
+                    self.send("POST", "/api/power", {"action": "on"})
                 elif ch == ord("O"):
-                    ok, d = api_call("POST", "/api/power", {"action": "off"})
-                    self.set_toast(d.get("message") if ok else str(d.get("error")), err=not ok)
-                    self.refresh()
-                elif ch in (ord("+"), ord("=")):
-                    self.quick_key("VolumeUp", "Volume +")
-                elif ch == ord("-"):
-                    self.quick_key("VolumeDown", "Volume -")
-                elif ch == ord("m"):
-                    self.quick_key("VolumeMute", "Mute toggled")
+                    self.send("POST", "/api/power", {"action": "off"})
+                elif ch in nav_keys:
+                    self.quick_key(nav_keys[ch])
                 elif ch == ord("v"):
                     lvl = self.prompt_input("Set Normalized Volume (0-50)", default="14")
-                    if lvl:
-                        self.set_toast(f"Normalizing volume to {lvl}...")
+                    if lvl and lvl.isdigit():
+                        self.set_toast(f"Setting volume to {lvl}...")
                         self.draw()
-                        ok, d = api_call("POST", "/api/volume", {"mode": "set", "value": int(lvl)}, timeout=20.0)
-                        self.set_toast(d.get("message") if ok else str(d.get("error")), err=not ok)
-                elif ch in (curses.KEY_UP, ord("k")):
-                    self.quick_key("Up")
-                elif ch in (curses.KEY_DOWN, ord("j")):
-                    self.quick_key("Down")
-                elif ch in (curses.KEY_LEFT, ord("h")):
-                    self.quick_key("Left")
-                elif ch in (curses.KEY_RIGHT, ord("l")):
-                    self.quick_key("Right")
-                elif ch in (10, 13, curses.KEY_ENTER):
-                    self.quick_key("Select")
-                elif ch in (curses.KEY_BACKSPACE, 127, 8):
-                    self.quick_key("Back")
-                elif ch == ord("H"):
-                    self.quick_key("Home")
-                elif ch == ord(" "):
-                    self.quick_key("Play", "Play / Pause")
-                elif ch == ord("["):
-                    self.quick_key("Rev", "Rewind")
-                elif ch == ord("]"):
-                    self.quick_key("Fwd", "Fast Forward")
-                elif ch == ord("i"):
-                    self.quick_key("Info", "Info (*)")
+                        self.send("POST", "/api/volume", {"mode": "set", "value": int(lvl)}, timeout=20.0, refresh=False)
                 elif ch == ord("/"):
                     txt = self.prompt_input("Type Text on TV")
                     if txt:
-                        ok, d = api_call("POST", "/api/type", {"text": txt})
-                        self.set_toast(d.get("message") if ok else str(d.get("error")), err=not ok)
-                elif ch in (ord("c"), ord("s"), ord("y"), ord("f")):
-                    target = {ord("c"): "hdmi1", ord("s"): "spotify", ord("y"): "youtube", ord("f"): "jellyfin"}[ch]
-                    ok, d = api_call("POST", "/api/app", {"target": target})
-                    self.set_toast(d.get("message") if ok else str(d.get("error")), err=not ok)
-                    self.refresh()
+                        self.send("POST", "/api/type", {"text": txt}, refresh=False)
+                elif ch in app_shortcuts:
+                    self.send("POST", "/api/app", {"target": app_shortcuts[ch]})
                 elif ch == ord("a"):
                     if not self.apps:
                         self.refresh(full=True)
-                    opts = [(a["id"], f"{a['name']}  ({a['id']})") for a in self.apps]
-                    chosen = self.prompt_choice("Launch Installed App", opts)
+                    chosen = self.prompt_choice("Launch Installed App", [(a["id"], f"{a['name']}  ({a['id']})") for a in self.apps])
                     if chosen:
-                        ok, d = api_call("POST", "/api/app", {"target": chosen})
-                        self.set_toast(d.get("message") if ok else str(d.get("error")), err=not ok)
-                        self.refresh()
+                        self.send("POST", "/api/app", {"target": chosen})
 
             elif self.tab == 1:
                 if ch in (curses.KEY_UP, ord("k")) and self.presets:
@@ -552,28 +525,16 @@ class TVApp:
                     p = self.presets[self.sel[1]]
                     self.set_toast(f"Launching '{p['name']}'...")
                     self.draw()
-                    ok, d = api_call("POST", f"/api/presets/{urllib.parse.quote(p['slug'])}/run", {})
-                    self.set_toast(d.get("message") if ok else str(d.get("error")), err=not ok)
-                    self.refresh()
-                elif ch == ord("s"):
-                    url = self.prompt_input("Play Spotify URL or URI")
+                    self.send("POST", f"/api/presets/{urllib.parse.quote(p['slug'])}/run", {})
+                elif ch in (ord("s"), ord("y")):
+                    kind = "spotify" if ch == ord("s") else "youtube"
+                    url = self.prompt_input(f"Play {kind.title()} URL / ID")
                     if url:
-                        ok, d = api_call("POST", "/api/spotify", {"target": url})
-                        self.set_toast(d.get("message") if ok else str(d.get("error")), err=not ok)
-                        self.refresh()
-                elif ch == ord("y"):
-                    url = self.prompt_input("Play YouTube Video or Playlist URL / ID")
-                    if url:
-                        ok, d = api_call("POST", "/api/youtube", {"target": url})
-                        self.set_toast(d.get("message") if ok else str(d.get("error")), err=not ok)
-                        self.refresh()
+                        self.send("POST", f"/api/{kind}", {"target": url})
                 elif ch == ord("a"):
                     self.wizard_new_preset()
                 elif ch == ord("d") and self.presets:
-                    p = self.presets[self.sel[1]]
-                    ok, d = api_call("DELETE", f"/api/presets/{urllib.parse.quote(p['slug'])}")
-                    self.set_toast(d.get("message") if ok else str(d.get("error")), err=not ok)
-                    self.refresh()
+                    self.send("DELETE", f"/api/presets/{urllib.parse.quote(self.presets[self.sel[1]]['slug'])}")
 
             elif self.tab == 2:
                 if ch in (curses.KEY_UP, ord("k")) and self.alarms:
@@ -584,28 +545,19 @@ class TVApp:
                     self.wizard_new_alarm()
                 elif ch in (ord("e"), ord(" ")) and self.alarms:
                     a = self.alarms[self.sel[2]]
-                    ok, d = api_call("PATCH", f"/api/alarms/{urllib.parse.quote(a['slug'])}", {"enabled": not a.get("enabled")})
-                    self.set_toast(d.get("message") if ok else str(d.get("error")), err=not ok)
-                    self.refresh()
+                    self.send("PATCH", f"/api/alarms/{urllib.parse.quote(a['slug'])}", {"enabled": not a.get("enabled")})
                 elif ch == ord("R") and self.alarms:
                     a = self.alarms[self.sel[2]]
                     new_name = self.prompt_input(f"Rename Alarm '{a['name']}'", default=a["name"])
                     if new_name and new_name != a["name"]:
-                        ok, d = api_call("PATCH", f"/api/alarms/{urllib.parse.quote(a['slug'])}", {"name": new_name})
-                        self.set_toast(d.get("message") if ok else str(d.get("error")), err=not ok)
-                        self.refresh()
+                        self.send("PATCH", f"/api/alarms/{urllib.parse.quote(a['slug'])}", {"name": new_name})
                 elif ch == ord("t") and self.alarms:
                     a = self.alarms[self.sel[2]]
                     self.set_toast(f"Test-firing '{a['name']}'...")
                     self.draw()
-                    ok, d = api_call("POST", f"/api/alarms/{urllib.parse.quote(a['slug'])}/test", {}, timeout=35.0)
-                    self.set_toast(d.get("message") if ok else str(d.get("error")), err=not ok)
-                    self.refresh()
+                    self.send("POST", f"/api/alarms/{urllib.parse.quote(a['slug'])}/test", {}, timeout=35.0)
                 elif ch == ord("d") and self.alarms:
-                    a = self.alarms[self.sel[2]]
-                    ok, d = api_call("DELETE", f"/api/alarms/{urllib.parse.quote(a['slug'])}")
-                    self.set_toast(d.get("message") if ok else str(d.get("error")), err=not ok)
-                    self.refresh()
+                    self.send("DELETE", f"/api/alarms/{urllib.parse.quote(self.alarms[self.sel[2]]['slug'])}")
 
             elif self.tab == 3:
                 if ch in (curses.KEY_UP, ord("k")) and self.timers:
@@ -617,81 +569,105 @@ class TVApp:
                 elif ch == ord("n"):
                     self.wizard_new_timer(quick_sleep=False)
                 elif ch == ord("d") and self.timers:
-                    t = self.timers[self.sel[3]]
-                    ok, d = api_call("DELETE", f"/api/timers/{urllib.parse.quote(t['slug'])}")
-                    self.set_toast(d.get("message") if ok else str(d.get("error")), err=not ok)
-                    self.refresh()
+                    self.send("DELETE", f"/api/timers/{urllib.parse.quote(self.timers[self.sel[3]]['slug'])}")
 
 
-HELP_TEXT = f"""tv — Control your Hisense Roku TV, alarms, and timers (cluster API: {API_BASE})
+def build_parser(base_url: str) -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="tv",
+        description=f"Control your Hisense Roku TV, alarms, and timers (API: {base_url}). Run without args for the interactive TUI.",
+    )
+    parser.add_argument("--json", action="store_true", dest="as_json", help="Print raw JSON response")
+    sub = parser.add_subparsers(dest="cmd")
 
-Interactive Menu:
-  tv                                        Open interactive TUI menu
+    sub.add_parser("status", help="Show live power, app, playback, alarms, and timers")
+    sub.add_parser("apps", help="List installed Roku apps")
+    sub.add_parser("on", help="Turn TV on")
+    sub.add_parser("off", help="Turn TV off")
 
-Quick Controls:
-  tv status                                 Show power, active app, playback, alarms & timers
-  tv on | tv off                            Turn TV on or off
-  tv vol up [N] | down [N] | +N | -N | mute Adjust volume
-  tv vol set <0-50>                         Normalize volume to exact level
-  tv hdmi1 | tv app <name-or-id> | tv apps  Switch input or launch any Roku app
-  tv spotify [url-or-uri] [--volume N]      Wake TV & play Spotify playlist/album/track
-  tv youtube [url-or-id] [--volume N]       Wake TV & play YouTube video or playlist
-  tv key <KeyName> [--count N]              Send Roku remote key (Home, Back, Play, Up, ...)
-  tv type "<text>"                          Type text into TV search/input field
+    for shortcut in ("hdmi1", "computer", "jellyfin", "netflix", "prime", "disney"):
+        sub.add_parser(shortcut, help=f"Launch {shortcut}")
 
-Named Alarms (run 24/7 on Guaranine cluster, shared with Web UI):
-  tv alarm list
-  tv alarm add <name> --time 07:30 [--days weekdays|daily|weekends|once|Mon,Wed]
-               (--spotify <url> | --youtube <url> | --app <name> | --on | --off)
-               [--volume 14]
-  tv alarm enable|disable|rm|test <name>
-  tv alarm rename <old> <new>
+    p_app = sub.add_parser("app", help="Launch an installed app by name or ID")
+    p_app.add_argument("target", nargs="+")
 
-Countdown Timers:
-  tv timer list
-  tv timer sleep <30m|1h>                   Quick sleep timer (turns TV off)
-  tv timer add <name> --in <20m|1h30m> --action <off|on|spotify|youtube|app> [--target ...]
-  tv timer cancel <name>
+    p_key = sub.add_parser("key", help="Send a Roku remote keypress")
+    p_key.add_argument("key")
+    p_key.add_argument("--count", type=int, default=1)
 
-Presets:
-  tv preset list | run <name> | rm <name>
-  tv preset add <name> --action <spotify|youtube|app> --target <url> [--volume N]
-"""
+    p_type = sub.add_parser("type", help="Type text into active TV input")
+    p_type.add_argument("text", nargs="+")
+
+    p_vol = sub.add_parser("vol", help="Adjust volume: up [N] | down [N] | +N | -N | mute | set <0-50>")
+    p_vol.add_argument("mode")
+    p_vol.add_argument("value", nargs="?", type=int)
+
+    for kind in ("spotify", "youtube"):
+        p_m = sub.add_parser(kind, help=f"Wake TV and launch {kind.title()}")
+        p_m.add_argument("target", nargs="?", default="")
+        p_m.add_argument("--volume", type=int, default=None)
+        p_m.add_argument("--verify", action="store_true")
+
+    p_sleep = sub.add_parser("sleep", help="Quick sleep timer (turns TV off)")
+    p_sleep.add_argument("duration")
+
+    p_al = sub.add_parser("alarm", help="Manage named alarms")
+    asub = p_al.add_subparsers(dest="acmd", required=True)
+    asub.add_parser("list")
+    pa_add = asub.add_parser("add")
+    pa_add.add_argument("name")
+    pa_add.add_argument("--time", required=True)
+    pa_add.add_argument("--days", default="daily")
+    pa_add.add_argument("--action", choices=["spotify", "youtube", "app", "on", "off"], default="")
+    pa_add.add_argument("--target", default="")
+    pa_add.add_argument("--spotify", default=None)
+    pa_add.add_argument("--youtube", default=None)
+    pa_add.add_argument("--app", default=None)
+    pa_add.add_argument("--on", action="store_true")
+    pa_add.add_argument("--off", action="store_true")
+    pa_add.add_argument("--volume", type=int, default=None)
+    pa_add.add_argument("--disabled", action="store_true")
+
+    pa_ren = asub.add_parser("rename")
+    pa_ren.add_argument("old_name")
+    pa_ren.add_argument("new_name")
+    for op in ("enable", "disable", "rm", "test"):
+        p_op = asub.add_parser(op)
+        p_op.add_argument("name")
+
+    p_tm = sub.add_parser("timer", help="Manage countdown timers")
+    tsub = p_tm.add_subparsers(dest="tcmd", required=True)
+    tsub.add_parser("list")
+    pt_sl = tsub.add_parser("sleep")
+    pt_sl.add_argument("duration")
+    pt_add = tsub.add_parser("add")
+    pt_add.add_argument("name")
+    pt_add.add_argument("--in", dest="duration", required=True)
+    pt_add.add_argument("--action", choices=["off", "on", "spotify", "youtube", "app"], default="off")
+    pt_add.add_argument("--target", default="")
+    pt_add.add_argument("--volume", type=int, default=None)
+    for op in ("cancel", "rm"):
+        p_op = tsub.add_parser(op)
+        p_op.add_argument("name")
+
+    p_pr = sub.add_parser("preset", help="Manage saved media presets")
+    psub = p_pr.add_subparsers(dest="pcmd", required=True)
+    psub.add_parser("list")
+    pp_add = psub.add_parser("add")
+    pp_add.add_argument("name")
+    pp_add.add_argument("--action", choices=["spotify", "youtube", "app"], required=True)
+    pp_add.add_argument("--target", required=True)
+    pp_add.add_argument("--volume", type=int, default=None)
+    for op in ("run", "rm"):
+        p_op = psub.add_parser(op)
+        p_op.add_argument("name")
+
+    return parser
 
 
-def parse_flags(tokens: list[str]) -> tuple[list[str], dict[str, str | bool]]:
-    pos: list[str] = []
-    flags: dict[str, str | bool] = {}
-    i = 0
-    while i < len(tokens):
-        t = tokens[i]
-        if t.startswith("--"):
-            key = t[2:]
-            if key in ("on", "off", "disabled", "verify", "json"):
-                flags[key] = True
-                i += 1
-            elif i + 1 < len(tokens):
-                flags[key] = tokens[i + 1]
-                i += 2
-            else:
-                raise ValueError(f"Missing value for {t}")
-        else:
-            pos.append(t)
-            i += 1
-    return pos, flags
-
-
-def run_cli(argv: list[str]) -> int:
-    if argv[0] in ("-h", "--help", "help"):
-        print(HELP_TEXT.rstrip())
-        return 0
-
-    pos, flags = parse_flags(argv)
-    as_json = bool(flags.get("json"))
-    cmd = pos[0].lower()
-
+def run_cli(args: argparse.Namespace, client: APIClient) -> int:
     def done(ok: bool, data: dict, text: str | None = None) -> int:
-        if as_json:
+        if args.as_json:
             print(json.dumps(data, indent=2))
         elif ok:
             print(text if text is not None else data.get("message", "OK"))
@@ -699,9 +675,10 @@ def run_cli(argv: list[str]) -> int:
             print(f"Error: {data.get('error', data)}", file=sys.stderr)
         return 0 if ok else 1
 
+    cmd = args.cmd
     if cmd == "status":
-        ok, d = api_call("GET", "/api/state")
-        if not ok or as_json:
+        ok, d = client.call("GET", "/api/state")
+        if not ok or args.as_json:
             return done(ok, d)
         tv = d.get("tv", {})
         if not tv.get("reachable"):
@@ -709,7 +686,7 @@ def run_cli(argv: list[str]) -> int:
         app = tv.get("active_app", {})
         pl = tv.get("player", {})
         lines = [
-            f"{tv.get('name', 'Roku TV')} (via {API_BASE})",
+            f"{tv.get('name', 'Roku TV')} (via {client.base_url})",
             f"Power:  {tv.get('power_mode')}",
             f"App:    {app.get('name') or 'Home'} ({app.get('id', '')})",
             f"Player: {pl.get('state', 'close')} ({pl.get('position_ms', 0) // 1000}s)",
@@ -718,203 +695,151 @@ def run_cli(argv: list[str]) -> int:
         return done(True, d, "\n".join(lines))
 
     if cmd == "apps":
-        ok, d = api_call("GET", "/api/apps")
-        if not ok or as_json:
+        ok, d = client.call("GET", "/api/apps")
+        if not ok or args.as_json:
             return done(ok, d)
         return done(True, d, "\n".join(f"{a['id']:<16} {a['name']}" for a in d.get("apps", [])))
 
     if cmd in ("on", "off"):
-        return done(*api_call("POST", "/api/power", {"action": cmd}))
+        return done(*client.call("POST", "/api/power", {"action": cmd}))
 
     if cmd in ("hdmi1", "computer", "jellyfin", "netflix", "prime", "disney"):
-        return done(*api_call("POST", "/api/app", {"target": cmd}))
+        return done(*client.call("POST", "/api/app", {"target": cmd}))
 
     if cmd == "app":
-        if len(pos) < 2:
-            raise ValueError("Usage: tv app <name-or-id>")
-        return done(*api_call("POST", "/api/app", {"target": " ".join(pos[1:])}))
+        return done(*client.call("POST", "/api/app", {"target": " ".join(args.target)}))
 
     if cmd == "key":
-        if len(pos) < 2:
-            raise ValueError("Usage: tv key <KeyName> [--count N]")
-        return done(*api_call("POST", "/api/key", {"key": pos[1], "count": int(flags.get("count", 1))}))
+        return done(*client.call("POST", "/api/key", {"key": args.key, "count": args.count}))
 
     if cmd == "type":
-        if len(pos) < 2:
-            raise ValueError('Usage: tv type "<text>"')
-        return done(*api_call("POST", "/api/type", {"text": " ".join(pos[1:])}))
+        return done(*client.call("POST", "/api/type", {"text": " ".join(args.text)}))
 
     if cmd == "vol":
-        if len(pos) < 2:
-            raise ValueError("Usage: tv vol up [N] | down [N] | +N | -N | mute | set <0-50>")
-        m = pos[1].lower()
+        m = args.mode.lower()
         if m == "mute":
             payload = {"mode": "mute"}
         elif m in ("up", "down"):
-            payload = {"mode": m, "value": int(pos[2]) if len(pos) > 2 else 1}
+            payload = {"mode": m, "value": args.value if args.value is not None else 1}
         elif m == "set":
-            if len(pos) < 3:
-                raise ValueError("Usage: tv vol set <0-50>")
-            payload = {"mode": "set", "value": int(pos[2])}
+            if args.value is None:
+                return done(False, {"error": "Usage: tv vol set <0-50>"})
+            payload = {"mode": "set", "value": args.value}
         elif re.fullmatch(r"[+-]\d+", m):
             n = int(m)
             payload = {"mode": "up" if n >= 0 else "down", "value": abs(n)}
         else:
-            raise ValueError("Usage: tv vol up [N] | down [N] | +N | -N | mute | set <0-50>")
-        return done(*api_call("POST", "/api/volume", payload, timeout=25.0))
+            return done(False, {"error": "Usage: tv vol up [N] | down [N] | +N | -N | mute | set <0-50>"})
+        return done(*client.call("POST", "/api/volume", payload, timeout=25.0))
 
     if cmd in ("spotify", "youtube"):
-        target = pos[1] if len(pos) > 1 else ""
-        vol = int(flags["volume"]) if "volume" in flags else None
-        return done(*api_call("POST", f"/api/{cmd}", {"target": target, "volume": vol, "verify": bool(flags.get("verify"))}, timeout=35.0))
+        return done(*client.call("POST", f"/api/{cmd}", {"target": args.target, "volume": args.volume, "verify": args.verify}, timeout=35.0))
 
     if cmd == "sleep":
-        if len(pos) < 2:
-            raise ValueError("Usage: tv sleep <30m|1h>")
-        return done(*api_call("POST", "/api/timers", {"name": "sleep", "duration": pos[1], "action": "off"}))
+        return done(*client.call("POST", "/api/timers", {"name": "sleep", "duration": args.duration, "action": "off"}))
 
     if cmd == "alarm":
-        if len(pos) < 2:
-            raise ValueError("Usage: tv alarm list|add|enable|disable|rename|rm|test ...")
-        op = pos[1].lower()
-        if op == "list":
-            ok, d = api_call("GET", "/api/alarms")
-            if not ok or as_json:
+        if args.acmd == "list":
+            ok, d = client.call("GET", "/api/alarms")
+            if not ok or args.as_json:
                 return done(ok, d)
             alarms = d.get("alarms", [])
             if not alarms:
                 return done(True, d, "No alarms configured.")
-            lines = []
-            for a in alarms:
-                st = "ON " if a.get("enabled") else "OFF"
-                vol = f" vol={a['volume']}" if a.get("volume") is not None else ""
-                tgt = f" {a['target']}" if a.get("target") else ""
-                nxt = f" (next: {a['next_trigger']})" if a.get("next_trigger") else ""
-                lines.append(f"[{st}] {a['name']} | {a['days']} @ {a['time']} | {a['action']}{tgt}{vol}{nxt}")
+            lines = [
+                f"[{'ON ' if a.get('enabled') else 'OFF'}] {a['name']} | {a['days']} @ {a['time']} | {a['action']}"
+                + (f" {a['target']}" if a.get("target") else "")
+                + (f" vol={a['volume']}" if a.get("volume") is not None else "")
+                + (f" (next: {a['next_trigger']})" if a.get("next_trigger") else "")
+                for a in alarms
+            ]
             return done(True, d, "\n".join(lines))
-        if op == "add":
-            if len(pos) < 3:
-                raise ValueError("Usage: tv alarm add <name> --time HH:MM [--days ...] (--spotify <url>|...)")
-            name = pos[2]
-            action = str(flags.get("action", ""))
-            target = str(flags.get("target", ""))
+        if args.acmd == "add":
+            action, target = args.action, args.target
             for short in ("spotify", "youtube", "app"):
-                if short in flags:
-                    action, target = short, str(flags[short])
-            for short in ("on", "off"):
-                if flags.get(short):
-                    action = short
-            payload = {
-                "name": name,
-                "time": str(flags.get("time", "")),
-                "days": str(flags.get("days", "daily")),
-                "action": action,
-                "target": target,
-                "volume": int(flags["volume"]) if "volume" in flags else None,
-                "enabled": not bool(flags.get("disabled")),
-            }
-            return done(*api_call("POST", "/api/alarms", payload))
-        if op == "rename":
-            if len(pos) < 4:
-                raise ValueError("Usage: tv alarm rename <old> <new>")
-            return done(*api_call("PATCH", f"/api/alarms/{urllib.parse.quote(pos[2])}", {"name": pos[3]}))
-        if op in ("enable", "disable"):
-            if len(pos) < 3:
-                raise ValueError(f"Usage: tv alarm {op} <name>")
-            return done(*api_call("PATCH", f"/api/alarms/{urllib.parse.quote(pos[2])}", {"enabled": op == "enable"}))
-        if op == "rm":
-            if len(pos) < 3:
-                raise ValueError("Usage: tv alarm rm <name>")
-            return done(*api_call("DELETE", f"/api/alarms/{urllib.parse.quote(pos[2])}"))
-        if op == "test":
-            if len(pos) < 3:
-                raise ValueError("Usage: tv alarm test <name>")
-            return done(*api_call("POST", f"/api/alarms/{urllib.parse.quote(pos[2])}/test", {}, timeout=35.0))
-        raise ValueError(f"Unknown alarm subcommand: {op}")
+                if getattr(args, short) is not None:
+                    action, target = short, getattr(args, short)
+            if args.on:
+                action = "on"
+            elif args.off:
+                action = "off"
+            return done(*client.call("POST", "/api/alarms", {
+                "name": args.name, "time": args.time, "days": args.days,
+                "action": action, "target": target, "volume": args.volume, "enabled": not args.disabled,
+            }))
+        if args.acmd == "rename":
+            return done(*client.call("PATCH", f"/api/alarms/{urllib.parse.quote(args.old_name)}", {"name": args.new_name}))
+        if args.acmd in ("enable", "disable"):
+            return done(*client.call("PATCH", f"/api/alarms/{urllib.parse.quote(args.name)}", {"enabled": args.acmd == "enable"}))
+        if args.acmd == "rm":
+            return done(*client.call("DELETE", f"/api/alarms/{urllib.parse.quote(args.name)}"))
+        if args.acmd == "test":
+            return done(*client.call("POST", f"/api/alarms/{urllib.parse.quote(args.name)}/test", {}, timeout=35.0))
 
     if cmd == "timer":
-        if len(pos) < 2:
-            raise ValueError("Usage: tv timer list|sleep|add|cancel ...")
-        op = pos[1].lower()
-        if op == "list":
-            ok, d = api_call("GET", "/api/timers")
-            if not ok or as_json:
+        if args.tcmd == "list":
+            ok, d = client.call("GET", "/api/timers")
+            if not ok or args.as_json:
                 return done(ok, d)
             timers = d.get("timers", [])
             if not timers:
                 return done(True, d, "No active timers.")
-            lines = [f"{t['name']} | in {fmt_rem(t['remaining_s'])} (at {t['fire_at'][11:19]}) | {t['action']} {t.get('target','')}".rstrip() for t in timers]
+            lines = [f"{t['name']} | in {fmt_rem(t['remaining_s'])} (at {t['fire_at'][11:19]}) | {t['action']} {t.get('target', '')}".rstrip() for t in timers]
             return done(True, d, "\n".join(lines))
-        if op == "sleep":
-            if len(pos) < 3:
-                raise ValueError("Usage: tv timer sleep <30m|1h>")
-            return done(*api_call("POST", "/api/timers", {"name": "sleep", "duration": pos[2], "action": "off"}))
-        if op == "add":
-            if len(pos) < 3:
-                raise ValueError("Usage: tv timer add <name> --in <30m> --action <off|spotify|...> [--target ...]")
-            payload = {
-                "name": pos[2],
-                "duration": str(flags.get("in", "")),
-                "action": str(flags.get("action", "off")),
-                "target": str(flags.get("target", "")),
-                "volume": int(flags["volume"]) if "volume" in flags else None,
-            }
-            return done(*api_call("POST", "/api/timers", payload))
-        if op in ("cancel", "rm"):
-            if len(pos) < 3:
-                raise ValueError("Usage: tv timer cancel <name>")
-            return done(*api_call("DELETE", f"/api/timers/{urllib.parse.quote(pos[2])}"))
-        raise ValueError(f"Unknown timer subcommand: {op}")
+        if args.tcmd == "sleep":
+            return done(*client.call("POST", "/api/timers", {"name": "sleep", "duration": args.duration, "action": "off"}))
+        if args.tcmd == "add":
+            return done(*client.call("POST", "/api/timers", {
+                "name": args.name, "duration": args.duration, "action": args.action,
+                "target": args.target, "volume": args.volume,
+            }))
+        if args.tcmd in ("cancel", "rm"):
+            return done(*client.call("DELETE", f"/api/timers/{urllib.parse.quote(args.name)}"))
 
     if cmd == "preset":
-        if len(pos) < 2:
-            raise ValueError("Usage: tv preset list|add|run|rm ...")
-        op = pos[1].lower()
-        if op == "list":
-            ok, d = api_call("GET", "/api/presets")
-            if not ok or as_json:
+        if args.pcmd == "list":
+            ok, d = client.call("GET", "/api/presets")
+            if not ok or args.as_json:
                 return done(ok, d)
             presets = d.get("presets", [])
             if not presets:
                 return done(True, d, "No presets saved.")
             lines = [f"{p['name']} | {p['action']} {p['target']}" + (f" vol={p['volume']}" if p.get("volume") is not None else "") for p in presets]
             return done(True, d, "\n".join(lines))
-        if op == "add":
-            if len(pos) < 3:
-                raise ValueError("Usage: tv preset add <name> --action <spotify|youtube|app> --target <url>")
-            payload = {
-                "name": pos[2],
-                "action": str(flags.get("action", "")),
-                "target": str(flags.get("target", "")),
-                "volume": int(flags["volume"]) if "volume" in flags else None,
-            }
-            return done(*api_call("POST", "/api/presets", payload))
-        if op == "run":
-            if len(pos) < 3:
-                raise ValueError("Usage: tv preset run <name>")
-            return done(*api_call("POST", f"/api/presets/{urllib.parse.quote(pos[2])}/run", {}))
-        if op == "rm":
-            if len(pos) < 3:
-                raise ValueError("Usage: tv preset rm <name>")
-            return done(*api_call("DELETE", f"/api/presets/{urllib.parse.quote(pos[2])}"))
-        raise ValueError(f"Unknown preset subcommand: {op}")
+        if args.pcmd == "add":
+            return done(*client.call("POST", "/api/presets", {
+                "name": args.name, "action": args.action, "target": args.target, "volume": args.volume,
+            }))
+        if args.pcmd == "run":
+            return done(*client.call("POST", f"/api/presets/{urllib.parse.quote(args.name)}/run", {}))
+        if args.pcmd == "rm":
+            return done(*client.call("DELETE", f"/api/presets/{urllib.parse.quote(args.name)}"))
 
-    raise ValueError(f"Unknown command: {cmd} (run `tv --help`)")
+    return 1
 
 
 def main() -> int:
+    base_url = resolve_api_base()
+    # Allow `tv vol -3` without argparse treating `-3` as an unknown short option.
     argv = sys.argv[1:]
-    if argv:
-        try:
-            return run_cli(argv)
-        except Exception as exc:
-            print(f"Error: {exc}", file=sys.stderr)
+    if len(argv) >= 2 and argv[0] == "vol" and re.fullmatch(r"-\d+", argv[1]):
+        argv = ["vol", "--", *argv[1:]]
+
+    client = APIClient(base_url)
+    try:
+        if argv:
+            args = build_parser(base_url).parse_args(argv)
+            if not args.cmd:
+                build_parser(base_url).print_help()
+                return 0
+            return run_cli(args, client)
+        if not sys.stdin.isatty() or not sys.stdout.isatty():
+            print("tv: interactive menu requires a TTY (run `tv --help` for CLI usage)", file=sys.stderr)
             return 1
-    if not sys.stdin.isatty() or not sys.stdout.isatty():
-        print("tv: interactive menu requires a TTY (run `tv --help` for CLI usage)", file=sys.stderr)
-        return 1
-    curses.wrapper(lambda stdscr: TVApp(stdscr).run())
-    return 0
+        curses.wrapper(lambda stdscr: TVApp(stdscr, client).run())
+        return 0
+    finally:
+        client.close()
 
 
 if __name__ == "__main__":

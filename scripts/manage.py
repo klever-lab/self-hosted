@@ -360,8 +360,8 @@ def deploy(cfg, selected):
             domain = cfg['hostnames'][app] + '.' + cfg['dns_suffix']
             fingerprints[app] = hashlib.sha256(
                 domain.encode()
-                + (ROOT / 'apps/tv/server.py').read_bytes()
-                + (ROOT / 'apps/tv/index.html').read_bytes()).hexdigest()
+                + b''.join((ROOT / 'apps/tv' / name).read_bytes()
+                           for name in ('server.py', 'index.html', 'app.css', 'app.js'))).hexdigest()
             apply([gateway(cfg, app)])
             enroll(app)
             continue
