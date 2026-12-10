@@ -7,7 +7,7 @@
 
   let state = null;
   let activeTab = "remote";
-  let renameSlug = "";
+  let editingAlarmSlug = "";
   let dialogInvokers = new WeakMap();
   const toastHistory = [];
 
@@ -21,6 +21,13 @@
     return h
       ? `${h}h ${String(m).padStart(2, "0")}m ${String(s).padStart(2, "0")}s`
       : `${m}m ${String(s).padStart(2, "0")}s`;
+  }
+
+  function fmtTime12(hhmm) {
+    const m = /^(\d{1,2}):(\d{2})$/.exec(String(hhmm || "").trim());
+    if (!m) return hhmm || "";
+    const hh = Number(m[1]);
+    return `${hh % 12 || 12}:${m[2]} ${hh < 12 ? "AM" : "PM"}`;
   }
 
   function svgIcon(name, cls = "icon") {
@@ -246,12 +253,17 @@
   [["tv-text", "tv-text-err"], ["sp-url", "sp-url-err"], ["yt-url", "yt-url-err"],
    ["pr-name", "pr-name-err"], ["pr-target", "pr-target-err"],
    ["al-name", "al-name-err"], ["al-time", "al-time-err"],
-   ["tm-name", "tm-name-err"], ["tm-dur", "tm-dur-err"], ["rename-input", "rename-input-err"]
+   ["tm-name", "tm-name-err"], ["tm-dur", "tm-dur-err"]
   ].forEach(([i, e]) => {
     $(i)?.addEventListener("input", () => setFieldError(i, e, ""));
   });
 
   /* ---- Custom Comboboxes (Design Guide Section 2) ---- */
+  const comboboxSetters = new Map();
+
+  function setComboboxValue(key, val) {
+    comboboxSetters.get(key)?.(val);
+  }
   function initCombobox(container) {
     const key = container.dataset.combobox;
     const input = container.querySelector(".custom-dropdown-input");
@@ -302,6 +314,11 @@
       setOpen(false);
       if (changed) hidden.dispatchEvent(new Event("change", { bubbles: true }));
     }
+
+    comboboxSetters.set(key, (val) => {
+      const opt = options.find((o) => o.dataset.value === val);
+      if (opt) commit(opt);
+    });
 
     function restore() {
       input.value = committedLabel;
@@ -369,8 +386,19 @@
 
   document.querySelectorAll("[data-combobox]").forEach(initCombobox);
 
+  function setCustomDaysError(msg) {
+    const err = $("al-days-custom-err");
+    err.textContent = msg || "";
+    err.hidden = !msg;
+  }
+
   $("al-days").addEventListener("change", () => {
     $("al-days-custom-wrap").hidden = $("al-days").value !== "custom";
+    setCustomDaysError("");
+  });
+
+  $("al-days-custom").addEventListener("change", () => {
+    setCustomDaysError("");
   });
 
   /* ---- Media Previews (Spotify & YouTube oEmbed) ---- */
@@ -379,6 +407,7 @@
   function formatSourceKind(action, kind = "") {
     if (action === "spotify") return kind ? `Spotify ${kind}` : "Spotify";
     if (action === "youtube") return kind ? `YouTube ${kind}` : "YouTube";
+    if (action === "show") return kind === "movie" ? "Movie" : "TV Show";
     if (action === "app") return "TV App";
     if (action === "on") return "Power On";
     if (action === "off") return "Power Off";
@@ -457,25 +486,29 @@
     return wrap;
   }
 
-  function bindLivePreview(getAction, inputEl, previewEl) {
+  function bindLivePreview(getAction, inputEl, previewEl, getHintName = null) {
     let timer = null;
     let seq = 0;
 
     async function fetchPreview() {
       const action = getAction();
       const target = inputEl.value.trim();
-      if (!["spotify", "youtube"].includes(action) || target.length < 11) {
+      const minLen = action === "app" ? 2 : action === "show" ? 5 : 11;
+      if (!["spotify", "youtube", "show", "app"].includes(action) || target.length < minLen) {
         renderLivePreview(previewEl, null);
         return;
       }
-      const key = `${action}|${target}`;
+      const hintName = getHintName ? getHintName().trim() : "";
+      const key = `${action}|${target}|${action === "show" ? hintName : ""}`;
       if (previewCache.has(key)) {
         renderLivePreview(previewEl, previewCache.get(key));
         return;
       }
       const mySeq = ++seq;
       try {
-        const r = await fetch(`/api/preview?action=${encodeURIComponent(action)}&target=${encodeURIComponent(target)}`, {
+        let qs = `action=${encodeURIComponent(action)}&target=${encodeURIComponent(target)}`;
+        if (hintName && action === "show") qs += `&name=${encodeURIComponent(hintName)}`;
+        const r = await fetch(`/api/preview?${qs}`, {
           headers: { Accept: "application/json" },
         });
         if (mySeq !== seq) return;
@@ -501,18 +534,31 @@
 
     inputEl.addEventListener("input", () => schedule(false));
     inputEl.addEventListener("change", () => schedule(true));
-    return () => schedule(true);
+    return (immediate = true) => schedule(immediate);
   }
 
   bindLivePreview(() => "spotify", $("sp-url"), $("sp-preview"));
   bindLivePreview(() => "youtube", $("yt-url"), $("yt-preview"));
 
-  const triggerPresetPreview = bindLivePreview(() => $("pr-action").value, $("pr-target"), $("pr-preview"));
+  const triggerPresetPreview = bindLivePreview(
+    () => $("pr-action").value,
+    $("pr-target"),
+    $("pr-preview"),
+    () => $("pr-name").value
+  );
+  $("pr-name").addEventListener("input", () => {
+    if ($("pr-action").value === "show") triggerPresetPreview(false);
+  });
   function syncPresetControls() {
     const act = $("pr-action").value;
     $("pr-shuffle-wrap").hidden = !["spotify", "youtube"].includes(act);
-    $("pr-target").placeholder = act === "spotify" ? "spotify:playlist:..." : act === "youtube" ? "https://www.youtube.com/watch?v=..." : "hdmi1, jellyfin, or app ID";
-    triggerPresetPreview();
+    $("pr-target").placeholder =
+      act === "spotify" ? "spotify:playlist:..."
+      : act === "youtube" ? "https://www.youtube.com/watch?v=..."
+      : act === "show" ? "Prime, Jellyfin, Disney+, Apple TV, Crave, Tubi, or Netflix URL"
+      : "hdmi1, jellyfin, or app ID";
+    if (act === "show") $("pr-favorite").checked = true;
+    triggerPresetPreview(true);
   }
   $("pr-action").addEventListener("change", syncPresetControls);
   syncPresetControls();
@@ -521,7 +567,7 @@
   function syncTimerControls() {
     const act = $("tm-action").value;
     $("tm-shuffle-wrap").hidden = !["spotify", "youtube"].includes(act);
-    triggerTimerPreview();
+    triggerTimerPreview(true);
   }
   $("tm-action").addEventListener("change", syncTimerControls);
   syncTimerControls();
@@ -531,6 +577,7 @@
   const ALARM_SOURCE_OPTIONS = [
     ["spotify", "Spotify"],
     ["youtube", "YouTube"],
+    ["show", "TV Show / Movie"],
     ["app", "App / Input"],
     ["on", "Power On"],
     ["off", "Power Off"],
@@ -687,6 +734,7 @@
       tgtInput.placeholder =
         act === "spotify" ? "https://open.spotify.com/playlist/..."
         : act === "youtube" ? "https://www.youtube.com/playlist?list=..."
+        : act === "show" ? "Prime, Jellyfin, Disney+, Apple TV, or Netflix URL"
         : "hdmi1, jellyfin, or app ID";
       tgtInput.classList.remove("is-invalid");
       setSourcesError("");
@@ -713,7 +761,72 @@
     addAlarmSourceRow({ action: "spotify", target: "", shuffle: false }, true);
   });
 
-  addAlarmSourceRow({ action: "spotify", target: "spotify:playlist:032dDV9gW2AntcpPfOAoaS", shuffle: false }, false);
+  const DEFAULT_ALARM_SOURCE = { action: "spotify", target: "spotify:playlist:032dDV9gW2AntcpPfOAoaS", shuffle: false };
+  const DEFAULT_CUSTOM_DAYS = new Set(["Mon", "Wed", "Fri"]);
+
+  function setCustomDayCheckboxes(daysSet) {
+    $("al-days-custom").querySelectorAll('input[name="al-day"]').forEach((cb) => {
+      cb.checked = daysSet.has(cb.value);
+    });
+  }
+
+  function enterAlarmEditMode(alarm) {
+    editingAlarmSlug = alarm.slug;
+    $("al-form-title").textContent = "Edit Alarm";
+    $("btn-alarm-submit").textContent = "Save Changes";
+    $("btn-alarm-cancel").hidden = false;
+    $("al-name").value = alarm.name || "";
+    $("al-time").value = alarm.time || "07:30";
+    $("al-vol").value = alarm.volume != null ? String(alarm.volume) : "";
+    setFieldError("al-name", "al-name-err", "");
+    setFieldError("al-time", "al-time-err", "");
+    setCustomDaysError("");
+    setSourcesError("");
+
+    const presetSchedules = ["weekdays", "daily", "weekends", "once"];
+    if (presetSchedules.includes(alarm.days)) {
+      setComboboxValue("al-days", alarm.days);
+    } else {
+      setComboboxValue("al-days", "custom");
+      const picked = new Set(String(alarm.days || "").split(",").map((s) => s.trim()).filter(Boolean));
+      setCustomDayCheckboxes(picked);
+    }
+
+    const sources = Array.isArray(alarm.sources) && alarm.sources.length
+      ? alarm.sources
+      : [{ action: alarm.action || "spotify", target: alarm.target || "", shuffle: Boolean(alarm.shuffle) }];
+    $("al-sources").replaceChildren();
+    sources.forEach((src) => addAlarmSourceRow(src, false));
+    setComboboxValue("al-source-mode", alarm.source_mode || "shuffle");
+
+    if (state) render(state);
+    $("form-alarm").scrollIntoView({ behavior: reducedMotion() ? "auto" : "smooth", block: "nearest" });
+    $("al-name").focus();
+  }
+
+  function exitAlarmEditMode() {
+    editingAlarmSlug = "";
+    $("al-form-title").textContent = "Create Alarm";
+    $("btn-alarm-submit").textContent = "Create Alarm";
+    $("btn-alarm-cancel").hidden = true;
+    $("al-name").value = "";
+    $("al-time").value = "07:30";
+    $("al-vol").value = "";
+    setFieldError("al-name", "al-name-err", "");
+    setFieldError("al-time", "al-time-err", "");
+    setCustomDaysError("");
+    setSourcesError("");
+    setComboboxValue("al-days", "weekdays");
+    setCustomDayCheckboxes(DEFAULT_CUSTOM_DAYS);
+    setComboboxValue("al-source-mode", "shuffle");
+    $("al-sources").replaceChildren();
+    addAlarmSourceRow(DEFAULT_ALARM_SOURCE, false);
+    if (state) render(state);
+  }
+
+  $("btn-alarm-cancel").addEventListener("click", exitAlarmEditMode);
+
+  addAlarmSourceRow(DEFAULT_ALARM_SOURCE, false);
 
   /* ---- Volume Slider (Design Guide Section 4) ---- */
   const volSlider = $("vol-slider");
@@ -1106,6 +1219,13 @@
     );
   });
 
+  $("fav-prev").addEventListener("click", () => {
+    $("favorites-gallery").scrollBy({ left: -360, behavior: reducedMotion() ? "auto" : "smooth" });
+  });
+  $("fav-next").addEventListener("click", () => {
+    $("favorites-gallery").scrollBy({ left: 360, behavior: reducedMotion() ? "auto" : "smooth" });
+  });
+
   $("form-preset").addEventListener("submit", (e) => {
     e.preventDefault();
     const name = $("pr-name").value.trim();
@@ -1117,11 +1237,13 @@
       api("/api/presets", {
         name, action: $("pr-action").value, target,
         volume: optVol("pr-vol"), shuffle: $("pr-shuffle").checked,
+        favorite: $("pr-favorite").checked,
       }).then(() => {
         $("pr-name").value = "";
         $("pr-target").value = "";
         $("pr-vol").value = "";
         $("pr-shuffle").checked = false;
+        $("pr-favorite").checked = false;
         renderLivePreview($("pr-preview"), null);
       })
     );
@@ -1151,18 +1273,34 @@
       sources.push({ action, target, shuffle });
     }
     setSourcesError("");
-    const days = $("al-days").value === "custom" ? $("al-days-custom").value.trim() : $("al-days").value;
-    const btn = e.currentTarget.querySelector('button[type="submit"]');
+    let days = $("al-days").value;
+    if (days === "custom") {
+      const pickedDays = Array.from($("al-days-custom").querySelectorAll('input[name="al-day"]:checked')).map((el) => el.value);
+      if (!pickedDays.length) {
+        setCustomDaysError("Select at least one day");
+        $("al-days-custom").querySelector('input[name="al-day"]')?.focus();
+        return;
+      }
+      days = pickedDays.join(",");
+    }
+    setCustomDaysError("");
+    const btn = $("btn-alarm-submit");
+    const targetSlug = editingAlarmSlug;
+    const path = targetSlug ? `/api/alarms/${encodeURIComponent(targetSlug)}` : "/api/alarms";
+    const method = targetSlug ? "PATCH" : "POST";
     withButtonLoading(btn, "Saving…", () =>
-      api("/api/alarms", {
+      api(path, {
         name,
         time: timeVal,
         days,
         source_mode: $("al-source-mode").value,
         sources,
         volume: optVol("al-vol"),
-      }).then(() => { $("al-name").value = ""; })
-    );
+      }, method)
+    ).then(() => {
+      if (targetSlug) exitAlarmEditMode();
+      else $("al-name").value = "";
+    });
   });
 
   $("form-timer").addEventListener("submit", (e) => {
@@ -1178,16 +1316,6 @@
         target: $("tm-target").value.trim(), volume: optVol("tm-vol"),
         shuffle: $("tm-shuffle").checked,
       })
-    );
-  });
-
-  $("form-rename").addEventListener("submit", (e) => {
-    e.preventDefault();
-    const next = $("rename-input").value.trim();
-    if (!next) { setFieldError("rename-input", "rename-input-err", "Enter a new alarm name"); $("rename-input").focus(); return; }
-    const btn = e.currentTarget.querySelector('button[type="submit"]');
-    withButtonLoading(btn, "Saving…", () =>
-      api(`/api/alarms/${encodeURIComponent(renameSlug)}`, { name: next }, "PATCH").then(() => closeModal($("rename-dialog")))
     );
   });
 
@@ -1282,6 +1410,15 @@
 
         const actions = document.createElement("div");
         actions.className = "row-wrap";
+        const favBtn = document.createElement("button");
+        favBtn.type = "button";
+        favBtn.className = "btn-icon btn-fav";
+        favBtn.setAttribute("aria-pressed", String(Boolean(p.favorite)));
+        const favLabel = p.favorite ? `Remove ${p.name} from favorites` : `Add ${p.name} to favorites`;
+        favBtn.setAttribute("aria-label", favLabel);
+        favBtn.title = favLabel;
+        favBtn.appendChild(svgIcon("star", "icon"));
+        favBtn.addEventListener("click", () => api(`/api/presets/${encodeURIComponent(p.slug)}`, { favorite: !p.favorite }, "PATCH"));
         const playBtn = document.createElement("button");
         playBtn.type = "button";
         playBtn.className = "btn btn-primary";
@@ -1292,9 +1429,74 @@
         delBtn.className = "btn btn-danger";
         delBtn.textContent = "Delete";
         delBtn.addEventListener("click", () => api(`/api/presets/${encodeURIComponent(p.slug)}`, null, "DELETE"));
-        actions.append(playBtn, delBtn);
+        actions.append(favBtn, playBtn, delBtn);
         row.append(main, actions);
         prList.appendChild(row);
+      }
+    }
+
+    // Homepage Favorites Sliding Gallery
+    const favGallery = $("favorites-gallery");
+    favGallery.replaceChildren();
+    const favorites = presets.filter((p) => p.favorite);
+    $("fav-nav").hidden = !favorites.length;
+    if (!favorites.length) {
+      const empty = document.createElement("div");
+      empty.className = "empty-state";
+      empty.textContent = "Star presets in Media & Presets to pin shows, apps, and playlists here.";
+      const goBtn = document.createElement("button");
+      goBtn.type = "button";
+      goBtn.className = "btn btn-secondary";
+      goBtn.textContent = "Open Media & Presets";
+      goBtn.addEventListener("click", () => selectTab("media", true));
+      favGallery.append(empty, goBtn);
+    } else {
+      for (const p of favorites) {
+        const card = document.createElement("button");
+        card.type = "button";
+        card.className = "fav-card";
+        card.title = `Launch ${p.name}`;
+
+        const placeholder = document.createElement("div");
+        placeholder.className = "fav-art-placeholder";
+        placeholder.textContent = formatSourceKind(p.action, p.kind);
+
+        if (p.thumbnail) {
+          const img = document.createElement("img");
+          img.className = "fav-art";
+          img.src = p.thumbnail;
+          img.alt = "";
+          img.loading = "lazy";
+          img.decoding = "async";
+          img.referrerPolicy = "no-referrer";
+          img.addEventListener("error", () => img.replaceWith(placeholder));
+          card.appendChild(img);
+        } else {
+          card.appendChild(placeholder);
+        }
+
+        const body = document.createElement("div");
+        body.className = "fav-body";
+        const title = document.createElement("div");
+        title.className = "fav-title";
+        title.textContent = p.name;
+        const sub = document.createElement("div");
+        sub.className = "fav-sub";
+        sub.textContent = p.author || p.title || formatSourceKind(p.action, p.kind);
+        body.append(title, sub);
+        card.appendChild(body);
+
+        card.addEventListener("click", async () => {
+          card.disabled = true;
+          card.setAttribute("aria-busy", "true");
+          try {
+            await api(`/api/presets/${encodeURIComponent(p.slug)}/run`, {});
+          } finally {
+            card.disabled = false;
+            card.removeAttribute("aria-busy");
+          }
+        });
+        favGallery.appendChild(card);
       }
     }
 
@@ -1338,6 +1540,12 @@
         stBadge.className = "badge " + (a.enabled ? "badge-good" : "badge-nominal");
         stBadge.textContent = a.enabled ? "Enabled" : "Paused";
         titleRow.append(switchLabel, stBadge);
+        if (a.slug === editingAlarmSlug) {
+          const edBadge = document.createElement("span");
+          edBadge.className = "badge badge-caution";
+          edBadge.textContent = "Editing";
+          titleRow.appendChild(edBadge);
+        }
 
         const sources = Array.isArray(a.sources) && a.sources.length
           ? a.sources
@@ -1351,7 +1559,7 @@
 
         const meta = document.createElement("div");
         meta.className = "record-mono";
-        meta.textContent = `${a.days} @ ${a.time}` + (a.volume != null ? ` · vol ${a.volume}` : "");
+        meta.textContent = `${a.days} @ ${a.time_12h || fmtTime12(a.time)}` + (a.volume != null ? ` · vol ${a.volume}` : "");
         main.append(titleRow, meta);
 
         const srcList = document.createElement("div");
@@ -1375,23 +1583,21 @@
         testBtn.className = "btn btn-secondary";
         testBtn.textContent = "Test";
         testBtn.addEventListener("click", () => withButtonLoading(testBtn, "Testing…", () => api(`/api/alarms/${encodeURIComponent(a.slug)}/test`, {})));
-        const renBtn = document.createElement("button");
-        renBtn.type = "button";
-        renBtn.className = "btn btn-quiet";
-        renBtn.textContent = "Rename";
-        renBtn.addEventListener("click", () => {
-          renameSlug = a.slug;
-          $("rename-input").value = a.name;
-          setFieldError("rename-input", "rename-input-err", "");
-          openModal($("rename-dialog"), renBtn);
-          $("rename-input").select();
-        });
+        const editBtn = document.createElement("button");
+        editBtn.type = "button";
+        editBtn.className = "btn btn-secondary";
+        editBtn.textContent = "Edit";
+        editBtn.addEventListener("click", () => enterAlarmEditMode(a));
         const delBtn = document.createElement("button");
         delBtn.type = "button";
         delBtn.className = "btn btn-danger";
         delBtn.textContent = "Delete";
-        delBtn.addEventListener("click", () => api(`/api/alarms/${encodeURIComponent(a.slug)}`, null, "DELETE"));
-        actions.append(testBtn, renBtn, delBtn);
+        delBtn.addEventListener("click", () =>
+          api(`/api/alarms/${encodeURIComponent(a.slug)}`, null, "DELETE").then(() => {
+            if (a.slug === editingAlarmSlug) exitAlarmEditMode();
+          })
+        );
+        actions.append(testBtn, editBtn, delBtn);
         row.append(main, actions);
         alList.appendChild(row);
       }
@@ -1421,7 +1627,8 @@
         title.append(nameEl, badgeEl);
         const meta = document.createElement("div");
         meta.className = "record-mono";
-        meta.textContent = `Fires at ${(t.fire_at || "").slice(11, 19)}` + (t.volume != null ? ` · vol ${t.volume}` : "");
+        const fireHHMM = (t.fire_at || "").slice(11, 16);
+        meta.textContent = `Fires at ${fireHHMM ? fmtTime12(fireHHMM) : "--:--"}` + (t.volume != null ? ` · vol ${t.volume}` : "");
         main.append(title, meta);
         if (t.title || t.thumbnail || t.action !== "off") {
           const srcWrap = document.createElement("div");

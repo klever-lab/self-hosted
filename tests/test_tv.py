@@ -194,6 +194,62 @@ class TVServerUnitTests(unittest.TestCase):
             self.assertEqual(m1['author'], 'Rick Astley')
             self.assertEqual(m2['thumbnail'], 'https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg')
 
+    def test_parse_show_target_and_poster_lookup(self):
+        jf = tv_server.parse_show_target('https://jellyfin.tail3a78b9.ts.net/web/#/details?id=0123456789abcdef0123456789abcdef')
+        self.assertEqual((jf['app_id'], jf['content_id'], jf['media_type']), ('592369', '0123456789abcdef0123456789abcdef', 'series'))
+
+        pv = tv_server.parse_show_target('https://www.primevideo.com/detail/B0863R383J')
+        self.assertEqual((pv['app_id'], pv['content_id']), ('13', 'B0863R383J'))
+
+        dp = tv_server.parse_show_target('https://www.disneyplus.com/en-ca/series/the-bear/2437281')
+        self.assertEqual((dp['app_id'], dp['content_id'], dp['slug_title']), ('291097', '2437281', 'The Bear'))
+
+        at = tv_server.parse_show_target('https://tv.apple.com/us/show/severance/umc.cmc.1srk2goyh2q2zdxcx605w8vtx')
+        self.assertEqual((at['app_id'], at['content_id'], at['slug_title']), ('551012', 'umc.cmc.1srk2goyh2q2zdxcx605w8vtx', 'Severance'))
+
+        nf = tv_server.parse_show_target('https://www.netflix.com/title/80057281')
+        self.assertEqual((nf['app_id'], nf['content_id']), ('12', '80057281'))
+
+        tb = tv_server.parse_show_target('tubi:movie:600001')
+        self.assertEqual((tb['app_id'], tb['content_id'], tb['media_type']), ('41468', '600001', 'movie'))
+
+        cr = tv_server.parse_show_target('https://www.crave.ca/en/tv-shows/letterkenny')
+        self.assertEqual((cr['app_id'], cr['content_id'], cr['slug_title']), ('278425', 'letterkenny', 'Letterkenny'))
+
+        pm = tv_server.parse_show_target('https://www.paramountplus.com/shows/halo/')
+        self.assertEqual((pm['app_id'], pm['content_id']), ('229863', 'halo'))
+
+        with self.assertRaises(ValueError):
+            tv_server.parse_show_target('https://example.com/random')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp)
+            tvmaze_json = json.dumps({
+                'name': 'Severance',
+                'webChannel': {'name': 'Apple TV'},
+                'image': {'medium': 'https://static.tvmaze.com/uploads/images/medium_portrait/548/1371406.jpg'},
+            }).encode('utf-8')
+
+            class FakeResp:
+                def geturl(self):
+                    return 'https://api.tvmaze.com/singlesearch/shows?q=Severance'
+                def read(self, _n=-1):
+                    return tvmaze_json
+                def __enter__(self):
+                    return self
+                def __exit__(self, *a):
+                    return False
+
+            with (
+                patch.object(tv_server, 'DATA_DIR', data),
+                patch.object(tv_server, 'META_CACHE_FILE', data / 'meta_cache.json'),
+                patch.object(tv_server, 'FAILED_META_CACHE', {}),
+                patch.object(tv_server.urllib.request, 'urlopen', return_value=FakeResp()),
+            ):
+                poster = tv_server.resolve_show_poster('Severance')
+            self.assertEqual(poster['title'], 'Severance')
+            self.assertIn('static.tvmaze.com', poster['thumbnail'])
+
     def test_time_duration_and_volume_bounds(self):
         self.assertEqual(tv_server.parse_time_hhmm('07:30'), (7, 30))
         self.assertEqual(tv_server.parse_time_hhmm('7:30pm'), (19, 30))
@@ -222,6 +278,15 @@ class TVServerUnitTests(unittest.TestCase):
         ref = dt.datetime(2026, 12, 11, 8, 0, tzinfo=tv_server.TZ)
         nxt = tv_server.next_alarm_datetime({'time': '07:30', 'days': 'weekdays', 'enabled': True}, ref)
         self.assertEqual(nxt, dt.datetime(2026, 12, 14, 7, 30, tzinfo=tv_server.TZ))
+        self.assertEqual(tv_server.format_time_12h('00:00'), '12:00 AM')
+        self.assertEqual(tv_server.format_time_12h('07:30'), '7:30 AM')
+        self.assertEqual(tv_server.format_time_12h('12:00'), '12:00 PM')
+        self.assertEqual(tv_server.format_time_12h('21:05'), '9:05 PM')
+        self.assertEqual(tv_server.format_next_trigger(dt.datetime(2026, 12, 11, 7, 30, tzinfo=tv_server.TZ), ref.replace(hour=6)), 'Today 7:30 AM')
+        self.assertEqual(tv_server.format_next_trigger(dt.datetime(2026, 12, 12, 7, 30, tzinfo=tv_server.TZ), ref), 'Tomorrow 7:30 AM')
+        nxt_label = tv_server.format_next_trigger(nxt, ref)
+        self.assertEqual(nxt_label, 'Mon 7:30 AM')
+        self.assertNotIn('2026', nxt_label)
 
     def test_html_has_no_inline_handlers_or_styles_or_native_select(self):
         html = (ROOT / 'apps/tv/index.html').read_text(encoding='utf-8')
@@ -236,7 +301,7 @@ class TVServerHTTPAndCLITests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         data = Path(self.tmp.name)
 
-        def fake_preview(action: str, target: str):
+        def fake_preview(action: str, target: str, hint_name: str = ''):
             if action == 'spotify':
                 return {
                     'title': 'Rap, Modern + 3',
@@ -253,6 +318,25 @@ class TVServerHTTPAndCLITests(unittest.TestCase):
                     'kind': 'video',
                     'provider': 'youtube',
                 }
+            if action == 'show':
+                info = tv_server.parse_show_target(target)
+                return {
+                    'title': hint_name or info['slug_title'] or info['provider_name'],
+                    'author': info['provider_name'],
+                    'thumbnail': 'https://static.tvmaze.com/uploads/images/medium_portrait/548/1371406.jpg',
+                    'kind': info['media_type'],
+                    'provider': 'show',
+                    'app_id': info['app_id'],
+                }
+            if action == 'app':
+                return {
+                    'title': 'Computer',
+                    'author': 'TV App',
+                    'thumbnail': '/api/app-icon/tvinput.hdmi1',
+                    'kind': 'app',
+                    'provider': 'app',
+                    'app_id': 'tvinput.hdmi1',
+                }
             return None
 
         patches = [
@@ -262,6 +346,7 @@ class TVServerHTTPAndCLITests(unittest.TestCase):
             patch.object(tv_server, 'PRESETS_FILE', data / 'presets.json'),
             patch.object(tv_server, 'EVENTS_FILE', data / 'events.json'),
             patch.object(tv_server, 'META_CACHE_FILE', data / 'meta_cache.json'),
+            patch.object(tv_server, 'APP_ICON_CACHE', {}),
             patch.object(tv_server, 'APP_DIR', ROOT / 'apps/tv'),
             patch.object(tv_server, 'resolve_media_preview', side_effect=fake_preview),
             patch.object(tv_server, 'get_tv_status', return_value={
@@ -272,6 +357,7 @@ class TVServerHTTPAndCLITests(unittest.TestCase):
             patch.object(tv_server, 'get_apps', return_value=[
                 {'id': 'tvinput.hdmi1', 'type': 'tvin', 'name': 'Computer'},
                 {'id': '22297', 'type': 'appl', 'name': 'Spotify Music'},
+                {'id': '551012', 'type': 'appl', 'name': 'Apple TV'},
             ]),
             patch.object(tv_server, 'ecp_post', return_value=None),
         ]
@@ -325,6 +411,18 @@ class TVServerHTTPAndCLITests(unittest.TestCase):
         self.assertEqual(payload['preview']['title'], 'Rap, Modern + 3')
         self.assertIn('spotifycdn.com', payload['preview']['thumbnail'])
 
+    def test_app_icon_endpoint_validates_known_app_ids(self):
+        with patch.object(tv_server, 'get_app_icon', return_value=('image/png', b'\x89PNGmockicon')) as mock_icon:
+            status, headers, body = self.raw_request('GET', '/api/app-icon/551012')
+            self.assertEqual(status, 200)
+            self.assertEqual(headers['Content-Type'], 'image/png')
+            self.assertEqual(body, b'\x89PNGmockicon')
+            mock_icon.assert_called_once_with('551012')
+        st_bad, _, _ = self.raw_request('GET', '/api/app-icon/not-an-installed-app')
+        self.assertEqual(st_bad, 404)
+        with self.assertRaises(ValueError):
+            tv_server.get_app_icon('../etc/passwd')
+
     def test_csrf_protections_block_cross_site_and_non_json(self):
         status, _, _ = self.raw_request(
             'POST', '/api/power', b'{"action":"off"}',
@@ -370,18 +468,55 @@ class TVServerHTTPAndCLITests(unittest.TestCase):
 
         rc, out = run(['alarm', 'rename', 'Morning', 'Weekday Wake'])
         self.assertEqual(rc, 0)
+
+        rc, _ = run(['alarm', 'test', 'Weekday Wake'])
+        self.assertEqual(rc, 0)
+
+        rc, out = run([
+            'alarm', 'edit', 'Weekday Wake',
+            '--name', 'Custom Mix', '--time', '08:15', '--days', 'Tue,Thu',
+            '--source', 'youtube:https://www.youtube.com/watch?v=dQw4w9WgXcQ:shuffle',
+            '--source', 'app:hdmi1', '--source-mode', 'sequence', '--volume', '19',
+        ])
+        self.assertEqual(rc, 0)
+        self.assertIn('Custom Mix', out)
+
         rc, out = run(['alarm', 'list'])
         self.assertEqual(rc, 0)
-        self.assertIn('Weekday Wake', out)
-        self.assertIn('Rap, Modern + 3', out)
+        self.assertIn('Custom Mix', out)
+        self.assertIn('Tue,Thu @ 8:15 AM', out)
+        self.assertIn('rotate(2)', out)
         self.assertIn('Morning Lo-Fi Mix', out)
-        self.assertIn('[shuffle]', out)
+        self.assertIn('vol=19', out)
+
+        raw_alarms = json.loads((Path(self.tmp.name) / 'alarms.json').read_text(encoding='utf-8'))
+        self.assertIsNone(raw_alarms['custom-mix']['last_source_index'])
+        self.assertEqual(raw_alarms['custom-mix']['last_items'], {})
 
         rc, out = run(['preset', 'list'])
         self.assertEqual(rc, 0)
         self.assertIn('Rap, Modern + 3', out)
+        self.assertIn('[fav]', out)
 
-        rc, _ = run(['alarm', 'rm', 'Weekday Wake'])
+        rc, out = run([
+            'preset', 'add', 'Severance', '--action', 'show',
+            '--target', 'https://tv.apple.com/us/show/severance/umc.cmc.1srk2goyh2q2zdxcx605w8vtx',
+            '--favorite',
+        ])
+        self.assertEqual(rc, 0)
+        rc, out = run(['preset', 'unfavorite', 'Severance'])
+        self.assertEqual(rc, 0)
+        rc, out = run(['preset', 'favorite', 'Severance'])
+        self.assertEqual(rc, 0)
+        rc, out = run(['preset', 'list'])
+        self.assertEqual(rc, 0)
+        self.assertIn('[fav] Severance', out)
+        rc, _ = run(['preset', 'run', 'Severance'])
+        self.assertEqual(rc, 0)
+        rc, _ = run(['preset', 'rm', 'Severance'])
+        self.assertEqual(rc, 0)
+
+        rc, _ = run(['alarm', 'rm', 'Custom Mix'])
         self.assertEqual(rc, 0)
 
         rc, _ = run(['timer', 'sleep', '45m'])

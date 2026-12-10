@@ -56,13 +56,13 @@ CSP_HEADER = (
     "style-src-attr 'unsafe-inline'; "
     "font-src https://fonts.gstatic.com; "
     "connect-src 'self'; "
-    "img-src 'self' https://*.scdn.co https://*.spotifycdn.com https://*.ytimg.com; "
+    "img-src 'self' https://*.scdn.co https://*.spotifycdn.com https://*.ytimg.com https://static.tvmaze.com; "
     "base-uri 'none'; "
     "form-action 'self'; "
     "frame-ancestors 'none'"
 )
 
-ALLOWED_THUMB_SUFFIXES = (".scdn.co", ".spotifycdn.com", ".ytimg.com")
+ALLOWED_THUMB_SUFFIXES = (".scdn.co", ".spotifycdn.com", ".ytimg.com", "static.tvmaze.com")
 
 STATIC_FILES = {
     "/": ("index.html", "text/html; charset=utf-8"),
@@ -80,6 +80,7 @@ DEFAULT_PRESETS = {
         "action": "spotify",
         "target": "spotify:playlist:032dDV9gW2AntcpPfOAoaS",
         "shuffle": False,
+        "favorite": True,
         "volume": None,
     }
 }
@@ -118,15 +119,28 @@ DAY_MAP = {
     "sun": "Sun", "sunday": "Sun",
 }
 
-VALID_ALARM_ACTIONS = ("spotify", "youtube", "app", "on", "off")
-VALID_PRESET_ACTIONS = ("spotify", "youtube", "app")
+VALID_ALARM_ACTIONS = ("spotify", "youtube", "show", "app", "on", "off")
+VALID_PRESET_ACTIONS = ("spotify", "youtube", "show", "app")
 VALID_SOURCE_MODES = ("shuffle", "sequence")
+
+SHOW_PROVIDERS = {
+    "jellyfin": ("592369", "Jellyfin"),
+    "prime": ("13", "Prime Video"),
+    "disney": ("291097", "Disney+"),
+    "appletv": ("551012", "Apple TV"),
+    "apple": ("551012", "Apple TV"),
+    "crave": ("278425", "Crave"),
+    "paramount": ("229863", "Paramount+"),
+    "tubi": ("41468", "Tubi"),
+    "netflix": ("12", "Netflix"),
+}
 
 STATE_LOCK = threading.RLock()
 ECP_LOCK = threading.Lock()
 CACHED_APPS: list[dict] = []
 CACHED_APPS_AT: float = 0.0
 FAILED_META_CACHE: dict[str, float] = {}
+APP_ICON_CACHE: dict[str, tuple[float, str, bytes]] = {}
 
 
 def now_local() -> dt.datetime:
@@ -463,12 +477,203 @@ def sanitize_thumbnail_url(url: str) -> str:
     return ""
 
 
-def resolve_media_preview(action: str, target: str) -> dict | None:
-    """Resolve title, author, kind, and cover/thumbnail via official Spotify/YouTube oEmbed."""
+def parse_show_target(raw: str) -> dict:
+    """Parse a TV show/movie deep-link URL or provider:id shorthand without network I/O."""
+    s = raw.strip()
+    if not s:
+        raise ValueError("Enter a show URL or provider:id (e.g. jellyfin:<id>, prime:<asin>)")
+
+    def _finish(provider: str, content_id: str, media_type: str = "series", slug_title: str = "") -> dict:
+        cid = content_id.strip()
+        if not re.fullmatch(r"[A-Za-z0-9._-]{2,128}", cid) or ".." in cid:
+            raise ValueError(f"Invalid show content ID: {cid!r}")
+        app_id, provider_name = SHOW_PROVIDERS[provider]
+        clean_title = re.sub(r"[-_]+", " ", urllib.parse.unquote(slug_title)).strip().title() if slug_title else ""
+        return {
+            "provider": provider,
+            "provider_name": provider_name,
+            "app_id": app_id,
+            "content_id": cid,
+            "media_type": "movie" if media_type == "movie" else "series",
+            "slug_title": clean_title,
+        }
+
+    # Shorthand: provider:[series|movie:]id
+    m_short = re.fullmatch(r"([a-z]+):(?:(series|movie):)?([A-Za-z0-9._-]{2,128})", s, re.I)
+    if m_short and m_short.group(1).lower() in SHOW_PROVIDERS:
+        return _finish(m_short.group(1).lower(), m_short.group(3), (m_short.group(2) or "series").lower())
+
+    parsed = urllib.parse.urlparse(s)
+    host = (parsed.hostname or "").lower()
+    path = parsed.path or ""
+
+    # Jellyfin URL (#/details?id=<id> or #!/details?id=<id> or ?id=<id>)
+    if "details" in path.lower() or "details" in (parsed.fragment or "").lower() or "jellyfin" in host:
+        frag_qs = urllib.parse.parse_qs(parsed.fragment.split("?", 1)[1]) if "?" in parsed.fragment else {}
+        q_qs = urllib.parse.parse_qs(parsed.query)
+        jf_id = (frag_qs.get("id") or q_qs.get("id") or [""])[0]
+        if jf_id:
+            return _finish("jellyfin", jf_id, "series")
+
+    # Prime Video / Amazon
+    if "primevideo.com" in host or host.startswith("amazon.") or ".amazon." in host:
+        if m := re.search(r"/(?:detail|gp/video/detail|dp)/([A-Za-z0-9]{8,20})", path):
+            return _finish("prime", m.group(1), "series")
+
+    # Disney+
+    if "disneyplus.com" in host:
+        if m := re.search(r"/(?:[a-z]{2}(?:-[a-z]{2})?/)?(series|movies)/([^/]+)/([A-Za-z0-9._-]+)", path):
+            return _finish("disney", m.group(3), "movie" if m.group(1) == "movies" else "series", m.group(2))
+        if m := re.search(r"/browse/entity-([A-Za-z0-9-]+)", path):
+            return _finish("disney", m.group(1), "series")
+
+    # Apple TV
+    if "tv.apple.com" in host:
+        if m := re.search(r"/(?:[a-z]{2}(?:-[a-z]{2})?/)?(show|movie)/([^/]+)/(umc\.cmc\.[A-Za-z0-9]+)", path):
+            return _finish("appletv", m.group(3), "movie" if m.group(1) == "movie" else "series", m.group(2))
+
+    # Crave
+    if "crave.ca" in host:
+        if m := re.search(r"/(tv-shows|movies)/([A-Za-z0-9._-]+)", path):
+            return _finish("crave", m.group(2), "movie" if m.group(1) == "movies" else "series", m.group(2))
+
+    # Paramount+
+    if "paramountplus.com" in host:
+        if m := re.search(r"/(shows|movies)/([^/]+)(?:/([A-Za-z0-9._-]+))?", path):
+            cid = m.group(3) or m.group(2)
+            return _finish("paramount", cid, "movie" if m.group(1) == "movies" else "series", m.group(2))
+
+    # Tubi
+    if "tubitv.com" in host:
+        if m := re.search(r"/(series|movies)/([0-9]+)(?:/([a-z0-9-]+))?", path):
+            return _finish("tubi", m.group(2), "movie" if m.group(1) == "movies" else "series", m.group(3) or "")
+
+    # Netflix
+    if "netflix.com" in host:
+        if m := re.search(r"/(?:title|watch)/([0-9]{4,16})", path):
+            return _finish("netflix", m.group(1), "series")
+
+    raise ValueError("Enter a supported show URL (Jellyfin, Prime Video, Disney+, Apple TV, Crave, Paramount+, Tubi, Netflix) or provider:id")
+
+
+def resolve_show_poster(query: str) -> dict | None:
+    """Resolve show title and poster via public zero-auth TVMaze singlesearch API."""
+    q = query.strip()
+    if len(q) < 2:
+        return None
+    cache_key = f"tvmaze:{q.lower()}"
+    with STATE_LOCK:
+        cache = load_json(META_CACHE_FILE, {})
+        if cached := cache.get(cache_key):
+            return dict(cached)
+        failed_at = FAILED_META_CACHE.get(cache_key)
+        if failed_at and (time.monotonic() - failed_at) < 600:
+            return None
+
+    url = "https://api.tvmaze.com/singlesearch/shows?q=" + urllib.parse.quote(q)
+    req = urllib.request.Request(url, headers={"User-Agent": "self-hosted-tv/1.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=6) as resp:
+            if urllib.parse.urlsplit(resp.geturl()).hostname != "api.tvmaze.com":
+                FAILED_META_CACHE[cache_key] = time.monotonic()
+                return None
+            payload = json.loads(resp.read(MAX_FEED_BYTES).decode("utf-8", errors="replace"))
+    except (OSError, ValueError, json.JSONDecodeError):
+        FAILED_META_CACHE[cache_key] = time.monotonic()
+        return None
+
+    img = payload.get("image") or {}
+    thumb = sanitize_thumbnail_url(str(img.get("medium") or img.get("original") or ""))
+    net = ((payload.get("network") or payload.get("webChannel") or {}).get("name") or "").strip()[:80]
+    meta = {
+        "title": str(payload.get("name") or q).strip()[:160],
+        "network": net,
+        "thumbnail": thumb,
+    }
+    if not meta["title"] and not meta["thumbnail"]:
+        return None
+    with STATE_LOCK:
+        cache = load_json(META_CACHE_FILE, {})
+        cache[cache_key] = meta
+        if len(cache) > 200:
+            for k in list(cache)[:-200]:
+                cache.pop(k, None)
+        save_json(META_CACHE_FILE, cache)
+    return meta
+
+
+def get_app_icon(app_id: str) -> tuple[str, bytes]:
+    """Fetch and cache the Roku channel icon bytes for a known app ID."""
+    aid = app_id.strip()
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", aid) or ".." in aid:
+        raise ValueError(f"Invalid app ID: {app_id!r}")
+    try:
+        known_ids = {a["id"] for a in get_apps()} | set(APP_SHORTCUTS.values())
+    except (OSError, RuntimeError, ET.ParseError):
+        known_ids = {a["id"] for a in CACHED_APPS} | set(APP_SHORTCUTS.values())
+    if aid not in known_ids:
+        raise ValueError(f"Unknown app ID: {app_id!r}")
+
+    now = time.monotonic()
+    with STATE_LOCK:
+        if cached := APP_ICON_CACHE.get(aid):
+            ts, ctype, data = cached
+            if (now - ts) < 3600:
+                return ctype, data
+
+    conn = http.client.HTTPConnection(PROXY_HOST, PROXY_PORT, timeout=4.0)
+    try:
+        conn.request("GET", f"/query/icon/{urllib.parse.quote(aid, safe='.')}", headers={"Host": TV_HOST_HEADER})
+        resp = conn.getresponse()
+        data = resp.read(MAX_FEED_BYTES)
+        if resp.status >= 400 or not data:
+            raise RuntimeError(f"Roku icon HTTP {resp.status}")
+        raw_ct = (resp.getheader("Content-Type") or "image/png").split(";", 1)[0].strip().lower()
+        ctype = raw_ct if raw_ct in ("image/png", "image/webp", "image/jpeg") else "image/png"
+    finally:
+        conn.close()
+
+    with STATE_LOCK:
+        APP_ICON_CACHE[aid] = (now, ctype, data)
+        if len(APP_ICON_CACHE) > 64:
+            for k in list(APP_ICON_CACHE)[:-64]:
+                APP_ICON_CACHE.pop(k, None)
+    return ctype, data
+
+
+def resolve_media_preview(action: str, target: str, *, hint_name: str = "") -> dict | None:
+    """Resolve title, author, kind, and cover/thumbnail via oEmbed, TVMaze, or Roku app icon."""
     act = action.strip().lower()
     tgt = target.strip()
-    if not tgt or act not in ("spotify", "youtube"):
+    if not tgt or act not in VALID_PRESET_ACTIONS:
         return None
+
+    if act == "app":
+        try:
+            app_id, app_name = resolve_app_id(tgt)
+        except (ValueError, OSError, RuntimeError, ET.ParseError):
+            return None
+        return {
+            "title": app_name,
+            "author": "TV App",
+            "thumbnail": f"/api/app-icon/{app_id}",
+            "kind": "app",
+            "provider": "app",
+            "app_id": app_id,
+        }
+
+    if act == "show":
+        info = parse_show_target(tgt)
+        lookup = hint_name.strip() or info["slug_title"]
+        poster = resolve_show_poster(lookup) if lookup else None
+        return {
+            "title": (poster or {}).get("title") or info["slug_title"] or info["provider_name"],
+            "author": info["provider_name"],
+            "thumbnail": (poster or {}).get("thumbnail") or f"/api/app-icon/{info['app_id']}",
+            "kind": info["media_type"],
+            "provider": "show",
+            "app_id": info["app_id"],
+        }
 
     if act == "spotify":
         uri = parse_spotify_target(tgt)
@@ -528,12 +733,12 @@ def attach_meta(item: dict) -> dict:
     """Attach cached (or lazily resolved) preview metadata to a source/preset dict."""
     action = item.get("action", "")
     target = item.get("target", "")
-    if action not in ("spotify", "youtube") or not target:
+    if action not in VALID_PRESET_ACTIONS or not target:
         return item
     if item.get("title") and item.get("thumbnail"):
         return item
     try:
-        meta = resolve_media_preview(action, target)
+        meta = resolve_media_preview(action, target, hint_name=str(item.get("name", "")))
     except ValueError:
         meta = None
     if meta:
@@ -618,6 +823,18 @@ def execute_action(
             path = f"/launch/837?contentId={urllib.parse.quote(vid, safe='')}" if vid else "/launch/837"
             ecp_post(path)
             return (f"Launched YouTube ({vid})" if vid else "Launched YouTube"), vid
+        if act == "show":
+            ensure_power_on()
+            if volume is not None:
+                set_volume_normalized(volume)
+            info = parse_show_target(target)
+            path = (
+                f"/launch/{urllib.parse.quote(info['app_id'], safe='.')}"
+                f"?contentId={urllib.parse.quote(info['content_id'], safe='')}"
+                f"&mediaType={urllib.parse.quote(info['media_type'], safe='')}"
+            )
+            ecp_post(path)
+            return f"Launched {info['provider_name']} ({info['content_id']})", info["content_id"]
         if act == "app":
             ensure_power_on()
             if volume is not None:
@@ -639,6 +856,8 @@ def normalize_source(raw: dict) -> dict:
         target = parse_spotify_target(target)
     elif action == "youtube" and target:
         parse_youtube_descriptor(target)
+    elif action == "show":
+        parse_show_target(target)
     elif action == "app" and not target:
         raise ValueError("App source requires a target app ID or name")
     shuffle = bool(raw.get("shuffle", False)) if action in ("spotify", "youtube") else False
@@ -704,6 +923,23 @@ def parse_time_hhmm(raw: str) -> tuple[int, int]:
     if not (0 <= hh <= 23 and 0 <= mm <= 59):
         raise ValueError(f"Invalid time: {raw}")
     return hh, mm
+
+
+def format_time_12h(hhmm: str) -> str:
+    hh, mm = parse_time_hhmm(hhmm)
+    return f"{hh % 12 or 12}:{mm:02d} {'AM' if hh < 12 else 'PM'}"
+
+
+def format_next_trigger(nxt: dt.datetime | None, ref: dt.datetime) -> str:
+    if nxt is None:
+        return ""
+    day_diff = (nxt.date() - ref.date()).days
+    t_str = format_time_12h(nxt.strftime("%H:%M"))
+    if day_diff == 0:
+        return f"Today {t_str}"
+    if day_diff == 1:
+        return f"Tomorrow {t_str}"
+    return f"{nxt.strftime('%a')} {t_str}"
 
 
 def normalize_days(days_str: str) -> tuple[str, list[str]]:
@@ -800,7 +1036,8 @@ def list_alarms() -> list[dict]:
             a["title"] = a["sources"][0].get("title", "")
             a["thumbnail"] = a["sources"][0].get("thumbnail", "")
             nxt = next_alarm_datetime(a, now)
-            a["next_trigger"] = nxt.strftime("%a %Y-%m-%d %H:%M %Z") if nxt else ""
+            a["time_12h"] = format_time_12h(a["time"])
+            a["next_trigger"] = format_next_trigger(nxt, now)
             a["next_in_s"] = int((nxt - now).total_seconds()) if nxt else None
             out.append(a)
         if changed:
@@ -827,10 +1064,16 @@ def list_timers() -> list[dict]:
 def list_presets() -> list[dict]:
     with STATE_LOCK:
         presets = load_json(PRESETS_FILE, DEFAULT_PRESETS)
+        has_any_fav = any("favorite" in p for p in presets.values())
         out = []
         changed = False
         for k in sorted(presets):
             p = dict(presets[k])
+            if "favorite" not in p:
+                p["favorite"] = (k == "morning-spotify" and not has_any_fav)
+                if p["favorite"]:
+                    presets[k] = p
+                    changed = True
             had_meta = bool(p.get("title") and p.get("thumbnail"))
             attach_meta(p)
             if not had_meta and p.get("title"):
@@ -1053,11 +1296,20 @@ class TVHandler(BaseHTTPRequestHandler):
             if path == "/api/preview":
                 act = qs.get("action", [""])[0]
                 tgt = qs.get("target", [""])[0]
-                meta = resolve_media_preview(act, tgt)
+                hint_name = qs.get("name", [""])[0]
+                meta = resolve_media_preview(act, tgt, hint_name=hint_name)
                 if not meta:
                     self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Preview unavailable"}, head_only=head_only)
                     return
                 self._send_json(HTTPStatus.OK, {"ok": True, "preview": meta}, head_only=head_only)
+                return
+            if m_icon := re.fullmatch(r"/api/app-icon/([^/]+)", path):
+                try:
+                    ctype, raw_icon = get_app_icon(urllib.parse.unquote(m_icon.group(1)))
+                except (ValueError, RuntimeError, OSError):
+                    self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "App icon unavailable"}, head_only=head_only)
+                    return
+                self._send_bytes(HTTPStatus.OK, ctype, raw_icon, head_only=head_only)
                 return
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Not found"}, head_only=head_only)
         except Exception as exc:
@@ -1161,10 +1413,13 @@ class TVHandler(BaseHTTPRequestHandler):
             alarms[slug] = alarm
             save_json(ALARMS_FILE, alarms)
         nxt = next_alarm_datetime(alarm)
-        alarm["next_trigger"] = nxt.strftime("%a %Y-%m-%d %H:%M %Z") if nxt else ""
+        now = now_local()
+        alarm["time_12h"] = format_time_12h(norm_time)
+        alarm["next_trigger"] = format_next_trigger(nxt, now)
         src_note = f", {len(sources)} sources ({source_mode})" if len(sources) > 1 else ""
-        record_event("alarm", f"Saved '{name}' ({norm_days} @ {norm_time}{src_note})")
-        return {"ok": True, "alarm": alarm, "message": f"Saved alarm '{name}' ({norm_days} @ {norm_time}{src_note})"}
+        friendly_t = alarm["time_12h"]
+        record_event("alarm", f"Saved '{name}' ({norm_days} @ {friendly_t}{src_note})")
+        return {"ok": True, "alarm": alarm, "message": f"Saved alarm '{name}' ({norm_days} @ {friendly_t}{src_note})"}
 
     def _post_timer(self, body: dict) -> dict:
         name = clean_name(str(body.get("name", "")), default="timer")
@@ -1178,6 +1433,8 @@ class TVHandler(BaseHTTPRequestHandler):
             target = parse_spotify_target(target)
         elif action == "youtube" and target:
             parse_youtube_descriptor(target)
+        elif action == "show":
+            parse_show_target(target)
         volume = parse_optional_volume(body.get("volume"))
         fire_dt = now_local() + dt.timedelta(seconds=secs)
         timer = attach_meta({
@@ -1204,7 +1461,7 @@ class TVHandler(BaseHTTPRequestHandler):
         slug = slugify(name)
         action = str(body.get("action", "")).strip().lower()
         if action not in VALID_PRESET_ACTIONS:
-            raise ValueError("Preset type must be spotify, youtube, or app")
+            raise ValueError("Preset type must be spotify, youtube, show, or app")
         target = str(body.get("target", "")).strip()
         if not target:
             raise ValueError("Enter a URL, URI, or app ID")
@@ -1212,12 +1469,15 @@ class TVHandler(BaseHTTPRequestHandler):
             target = parse_spotify_target(target)
         elif action == "youtube":
             parse_youtube_descriptor(target)
+        elif action == "show":
+            parse_show_target(target)
         preset = attach_meta({
             "name": name,
             "slug": slug,
             "action": action,
             "target": target,
             "shuffle": bool(body.get("shuffle", False)) if action in ("spotify", "youtube") else False,
+            "favorite": bool(body.get("favorite", False)),
             "volume": parse_optional_volume(body.get("volume")),
         })
         with STATE_LOCK:
@@ -1238,6 +1498,7 @@ class TVHandler(BaseHTTPRequestHandler):
                 "/api/type": self._post_type,
                 "/api/volume": self._post_volume,
                 "/api/app": lambda b: self._post_media("app", b),
+                "/api/show": lambda b: self._post_media("show", b),
                 "/api/spotify": lambda b: self._post_media("spotify", b),
                 "/api/youtube": lambda b: self._post_media("youtube", b),
                 "/api/alarms": self._post_alarm,
@@ -1274,10 +1535,73 @@ class TVHandler(BaseHTTPRequestHandler):
         except Exception as exc:
             self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
 
+    def _patch_preset(self, old_slug: str, body: dict) -> dict:
+        with STATE_LOCK:
+            presets = load_json(PRESETS_FILE, DEFAULT_PRESETS)
+            if old_slug not in presets:
+                raise ValueError(f"Preset not found: {old_slug}")
+            p = dict(presets[old_slug])
+            refresh_meta = False
+            if "action" in body:
+                act = str(body["action"]).strip().lower()
+                if act not in VALID_PRESET_ACTIONS:
+                    raise ValueError("Preset type must be spotify, youtube, show, or app")
+                if p.get("action") != act:
+                    p["action"] = act
+                    refresh_meta = True
+            if "target" in body:
+                tgt = str(body["target"]).strip()
+                if not tgt:
+                    raise ValueError("Enter a URL, URI, or app ID")
+                if p["action"] == "spotify":
+                    tgt = parse_spotify_target(tgt)
+                elif p["action"] == "youtube":
+                    parse_youtube_descriptor(tgt)
+                elif p["action"] == "show":
+                    parse_show_target(tgt)
+                if p.get("target") != tgt:
+                    p["target"] = tgt
+                    refresh_meta = True
+            if "favorite" in body:
+                p["favorite"] = bool(body["favorite"])
+            else:
+                p.setdefault("favorite", False)
+            if "shuffle" in body:
+                p["shuffle"] = bool(body["shuffle"]) if p["action"] in ("spotify", "youtube") else False
+            if "volume" in body:
+                p["volume"] = parse_optional_volume(body["volume"])
+            if "name" in body and str(body["name"]).strip():
+                new_name = clean_name(str(body["name"]))
+                new_slug = slugify(new_name)
+                if new_slug != old_slug:
+                    if new_slug in presets:
+                        raise ValueError(f"Preset already exists: {new_name}")
+                    presets.pop(old_slug)
+                    p["slug"] = new_slug
+                    presets[new_slug] = p
+                else:
+                    presets[old_slug] = p
+                if p.get("name") != new_name:
+                    p["name"] = new_name
+                    refresh_meta = p["action"] == "show"
+            else:
+                presets[old_slug] = p
+            if refresh_meta:
+                for k in ("title", "author", "thumbnail", "kind"):
+                    p.pop(k, None)
+                attach_meta(p)
+            save_json(PRESETS_FILE, presets)
+        verb = ("Pinned" if p["favorite"] else "Unpinned") if set(body) == {"favorite"} else "Updated"
+        return {"ok": True, "preset": p, "message": f"{verb} preset '{p['name']}'"}
+
     def do_PATCH(self) -> None:
         path = urllib.parse.urlsplit(self.path).path.rstrip("/")
         try:
             body = self._read_json()
+            if m_pr := re.fullmatch(r"/api/presets/([^/]+)", path):
+                slug = slugify(urllib.parse.unquote(m_pr.group(1)))
+                self._send_json(HTTPStatus.OK, self._patch_preset(slug, body))
+                return
             m_al = re.fullmatch(r"/api/alarms/([^/]+)", path)
             if not m_al:
                 self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Not found"})
@@ -1296,6 +1620,7 @@ class TVHandler(BaseHTTPRequestHandler):
                     a["last_fired_minute"] = ""
                 if "days" in body:
                     a["days"], _ = normalize_days(str(body["days"]))
+                    a["last_fired_minute"] = ""
                 if "source_mode" in body:
                     mode = str(body["source_mode"]).strip().lower()
                     if mode not in VALID_SOURCE_MODES:
@@ -1306,6 +1631,8 @@ class TVHandler(BaseHTTPRequestHandler):
                     a["action"] = a["sources"][0]["action"]
                     a["target"] = a["sources"][0]["target"]
                     a["shuffle"] = a["sources"][0]["shuffle"]
+                    a["last_source_index"] = None
+                    a["last_items"] = {}
                 else:
                     if "action" in body:
                         act = str(body["action"]).strip().lower()
@@ -1319,6 +1646,8 @@ class TVHandler(BaseHTTPRequestHandler):
                             tgt = parse_spotify_target(tgt)
                         elif a["action"] == "youtube" and tgt:
                             parse_youtube_descriptor(tgt)
+                        elif a["action"] == "show":
+                            parse_show_target(tgt)
                         a["target"] = tgt
                         a["sources"][0]["target"] = tgt
                         for k in ("title", "author", "thumbnail", "kind"):
@@ -1345,6 +1674,9 @@ class TVHandler(BaseHTTPRequestHandler):
                 else:
                     alarms[old_slug] = a
                 save_json(ALARMS_FILE, alarms)
+            now = now_local()
+            a["time_12h"] = format_time_12h(a["time"])
+            a["next_trigger"] = format_next_trigger(next_alarm_datetime(a, now), now)
             self._send_json(HTTPStatus.OK, {"ok": True, "alarm": a, "message": f"Updated alarm '{a['name']}'"})
         except PermissionError as exc:
             self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": str(exc)})

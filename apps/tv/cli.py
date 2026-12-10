@@ -113,8 +113,8 @@ def parse_source_spec(raw: str, *, default_shuffle: bool = False) -> dict:
     else:
         action, rest = s, ""
     action = action.strip().lower()
-    if action not in ("spotify", "youtube", "app", "on", "off"):
-        raise ValueError(f"Invalid source action {action!r}; use spotify, youtube, app, on, or off")
+    if action not in ("spotify", "youtube", "show", "app", "on", "off"):
+        raise ValueError(f"Invalid source action {action!r}; use spotify, youtube, show, app, on, or off")
     shuffle = default_shuffle if action in ("spotify", "youtube") else False
     target = rest.strip()
     if target.lower().endswith(":shuffle"):
@@ -219,10 +219,13 @@ class TVApp:
                 win.addnstr(bh - 1, 2, " Enter: confirm | Esc: cancel ", bw - 4, curses.color_pair(5))
                 win.move(field_y, 4 + (pos - offset))
                 win.refresh()
-                ch = win.get_wch()
+                try:
+                    ch = win.get_wch()
+                except KeyboardInterrupt:
+                    return None
                 if ch in ("\n", "\r", curses.KEY_ENTER):
                     return "".join(buf).strip()
-                if ch == "\x1b":
+                if ch in ("\x1b", "\x03"):
                     return None
                 if ch in (curses.KEY_BACKSPACE, "\x7f", "\b"):
                     if pos > 0:
@@ -267,8 +270,11 @@ class TVApp:
                 win.addnstr(2 + i, 2, (("▸ " if row == idx else "  ") + label).ljust(bw - 4), bw - 4, attr)
             win.addnstr(bh - 1, 2, " ↑/↓ move | Enter select | Esc cancel ", bw - 4, curses.color_pair(5))
             win.refresh()
-            ch = win.getch()
-            if ch in (27, ord("q")):
+            try:
+                ch = win.getch()
+            except KeyboardInterrupt:
+                return None
+            if ch in (3, 27, ord("q")):
                 return None
             if ch in (curses.KEY_UP, ord("k")):
                 idx = (idx - 1) % len(options)
@@ -345,7 +351,7 @@ class TVApp:
             self.stdscr.addnstr(top + idx, 2, text, w - 4, (curses.color_pair(2) | curses.A_BOLD) if heading else curses.color_pair(1))
 
     def _draw_media(self, top: int, bot: int, w: int) -> None:
-        self.stdscr.addnstr(top, 2, "SAVED PRESETS  (Enter: Play | s: Play Spotify URL | y: Play YouTube URL | a: Add | d: Delete)", w - 4, curses.color_pair(2) | curses.A_BOLD)
+        self.stdscr.addnstr(top, 2, "SAVED PRESETS  (Enter: Play | f: Favorite | s: Play Spotify | y: Play YouTube | a: Add | d: Delete)", w - 4, curses.color_pair(2) | curses.A_BOLD)
         if not self.presets:
             self.stdscr.addnstr(top + 2, 4, "No presets saved yet. Press 'a' to add one, or 's'/'y' to play a URL now.", w - 6, curses.color_pair(5))
             return
@@ -353,13 +359,14 @@ class TVApp:
         for i, p in enumerate(self.presets):
             if top + 2 + i >= bot:
                 break
+            fav = "[fav] " if p.get("favorite") else "      "
             vol = f" vol={p['volume']}" if p.get("volume") is not None else ""
             desc = format_source_summary(p)
-            line = f"{'▸ ' if i == self.sel[1] else '  '}{p['name']:<20}  {desc}{vol}"
+            line = f"{'▸ ' if i == self.sel[1] else '  '}{fav}{p['name']:<20}  {desc}{vol}"
             self.stdscr.addnstr(top + 2 + i, 2, line, w - 4, (curses.color_pair(6) | curses.A_BOLD) if i == self.sel[1] else curses.color_pair(1))
 
     def _draw_alarms(self, top: int, bot: int, w: int) -> None:
-        self.stdscr.addnstr(top, 2, "NAMED ALARMS  (n: New | e/Space: Toggle | t: Test now | R: Rename | d: Delete)", w - 4, curses.color_pair(2) | curses.A_BOLD)
+        self.stdscr.addnstr(top, 2, "NAMED ALARMS  (n: New | E: Edit | e/Space: Toggle | t: Test now | R: Rename | d: Delete)", w - 4, curses.color_pair(2) | curses.A_BOLD)
         if not self.alarms:
             self.stdscr.addnstr(top + 2, 4, "No alarms yet. Press 'n' to create your first named alarm!", w - 6, curses.color_pair(5))
             return
@@ -371,7 +378,8 @@ class TVApp:
             vol = f" v={a['volume']}" if a.get("volume") is not None else ""
             desc = format_alarm_sources(a)
             nxt = f"  next: {a['next_trigger']}" if a.get("next_trigger") else ""
-            line = f"{'▸ ' if i == self.sel[2] else '  '}[{state}] {a['name']:<16} {a['days']:<10} @ {a['time']}  {desc}{vol}{nxt}"
+            t_disp = a.get("time_12h") or a["time"]
+            line = f"{'▸ ' if i == self.sel[2] else '  '}[{state}] {a['name']:<16} {a['days']:<10} @ {t_disp}  {desc}{vol}{nxt}"
             attr = (curses.color_pair(6) | curses.A_BOLD) if i == self.sel[2] else (curses.color_pair(3) if a.get("enabled") else curses.color_pair(5))
             self.stdscr.addnstr(top + 2 + i, 2, line, w - 4, attr)
 
@@ -388,13 +396,51 @@ class TVApp:
             line = f"{'▸ ' if i == self.sel[3] else '  '}{t['name']:<18} in {fmt_rem(t.get('remaining_s', 0)):<10} (at {t.get('fire_at', '')[11:19]})  ->  {desc}"
             self.stdscr.addnstr(top + 2 + i, 2, line, w - 4, (curses.color_pair(6) | curses.A_BOLD) if i == self.sel[3] else curses.color_pair(4))
 
-    def wizard_new_alarm(self) -> None:
-        name = self.prompt_input("Alarm Name", hint="e.g. Morning, Gym, Bedtime Off")
-        if not name:
-            return
-        t_str = self.prompt_input("Alarm Time", default="07:30", hint="24h HH:MM or 12h like 7:30am (America/New_York)")
-        if not t_str:
-            return
+    def _prompt_alarm_sources(self) -> list[dict] | None:
+        sources: list[dict] = []
+        while len(sources) < 12:
+            idx_lbl = f"Source {len(sources) + 1}"
+            action = self.prompt_choice(f"{idx_lbl} — Action", [
+                ("spotify", "Play Spotify playlist / album / track"),
+                ("youtube", "Play YouTube video / playlist"),
+                ("show", "Play TV Show / Movie deep link"),
+                ("app", "Launch TV App / HDMI input"),
+                ("on", "Turn TV On"),
+                ("off", "Turn TV Off"),
+            ])
+            if not action:
+                return sources or None
+            target = ""
+            shuffle = False
+            if action == "spotify":
+                default_sp = self.presets[0]["target"] if (not sources and self.presets and self.presets[0]["action"] == "spotify") else ""
+                target = self.prompt_input(f"{idx_lbl} — Spotify URL or URI", default=default_sp)
+                if target is None:
+                    return None
+                sh = self.prompt_choice(f"{idx_lbl} — Shuffle Spotify playlist?", [("yes", "Yes — pick a random track"), ("no", "No — play playlist normally")])
+                shuffle = sh == "yes"
+            elif action == "youtube":
+                target = self.prompt_input(f"{idx_lbl} — YouTube Video or Playlist URL / ID")
+                if target is None:
+                    return None
+                sh = self.prompt_choice(f"{idx_lbl} — Shuffle YouTube playlist?", [("yes", "Yes — pick a random video"), ("no", "No — play first video")])
+                shuffle = sh == "yes"
+            elif action == "show":
+                target = self.prompt_input(f"{idx_lbl} — Show URL or provider:id")
+                if target is None:
+                    return None
+            elif action == "app":
+                opts = [(a["id"], f"{a['name']} ({a['id']})") for a in self.apps] or [("tvinput.hdmi1", "Computer (HDMI 1)")]
+                target = self.prompt_choice(f"{idx_lbl} — Choose App / Input", opts) or ""
+                if not target:
+                    return None
+            sources.append({"action": action, "target": target, "shuffle": shuffle})
+            more = self.prompt_choice(f"Added {len(sources)} source(s) — add another?", [("no", "Done adding sources"), ("yes", "Add another source (shuffle/rotate)")])
+            if more != "yes":
+                break
+        return sources
+
+    def _prompt_repeat_days(self) -> str | None:
         days = self.prompt_choice("Repeat Schedule", [
             ("weekdays", "Weekdays (Mon-Fri)"),
             ("daily", "Every day"),
@@ -402,51 +448,23 @@ class TVApp:
             ("once", "Once (next occurrence)"),
             ("custom", "Custom days (e.g. Mon,Wed,Fri)..."),
         ])
+        if days == "custom":
+            return self.prompt_input("Custom Days", default="Mon,Wed,Fri")
+        return days
+
+    def wizard_new_alarm(self) -> None:
+        name = self.prompt_input("Alarm Name", hint="e.g. Morning, Gym, Bedtime Off")
+        if not name:
+            return
+        t_str = self.prompt_input("Alarm Time", default="07:30", hint="24h HH:MM or 12h like 7:30am (America/New_York)")
+        if not t_str:
+            return
+        days = self._prompt_repeat_days()
         if not days:
             return
-        if days == "custom":
-            days = self.prompt_input("Custom Days", default="Mon,Wed,Fri")
-            if not days:
-                return
-
-        sources: list[dict] = []
-        while len(sources) < 12:
-            idx_lbl = f"Source {len(sources) + 1}"
-            action = self.prompt_choice(f"{idx_lbl} — Action", [
-                ("spotify", "Play Spotify playlist / album / track"),
-                ("youtube", "Play YouTube video / playlist"),
-                ("app", "Launch TV App / HDMI input"),
-                ("on", "Turn TV On"),
-                ("off", "Turn TV Off"),
-            ])
-            if not action:
-                if not sources:
-                    return
-                break
-            target = ""
-            shuffle = False
-            if action == "spotify":
-                default_sp = self.presets[0]["target"] if (not sources and self.presets and self.presets[0]["action"] == "spotify") else ""
-                target = self.prompt_input(f"{idx_lbl} — Spotify URL or URI", default=default_sp)
-                if target is None:
-                    return
-                sh = self.prompt_choice(f"{idx_lbl} — Shuffle Spotify playlist?", [("yes", "Yes — pick a random track"), ("no", "No — play playlist normally")])
-                shuffle = sh == "yes"
-            elif action == "youtube":
-                target = self.prompt_input(f"{idx_lbl} — YouTube Video or Playlist URL / ID")
-                if target is None:
-                    return
-                sh = self.prompt_choice(f"{idx_lbl} — Shuffle YouTube playlist?", [("yes", "Yes — pick a random video"), ("no", "No — play first video")])
-                shuffle = sh == "yes"
-            elif action == "app":
-                opts = [(a["id"], f"{a['name']} ({a['id']})") for a in self.apps] or [("tvinput.hdmi1", "Computer (HDMI 1)")]
-                target = self.prompt_choice(f"{idx_lbl} — Choose App / Input", opts) or ""
-                if not target:
-                    return
-            sources.append({"action": action, "target": target, "shuffle": shuffle})
-            more = self.prompt_choice(f"Added {len(sources)} source(s) — add another?", [("no", "Done adding sources"), ("yes", "Add another source (shuffle/rotate)")])
-            if more != "yes":
-                break
+        sources = self._prompt_alarm_sources()
+        if not sources:
+            return
 
         source_mode = "shuffle"
         if len(sources) > 1:
@@ -462,6 +480,50 @@ class TVApp:
             "source_mode": source_mode, "sources": sources,
             "volume": int(vol_str) if vol_str.strip() else None,
         })
+
+    def wizard_edit_alarm(self, alarm: dict) -> None:
+        field = self.prompt_choice(f"Edit '{alarm['name']}'", [
+            ("time", f"Time ({alarm['time']})"),
+            ("days", f"Repeat days ({alarm['days']})"),
+            ("sources", f"Sources ({format_alarm_sources(alarm)})"),
+            ("volume", f"Volume ({alarm['volume'] if alarm.get('volume') is not None else 'unchanged'})"),
+            ("name", f"Name ({alarm['name']})"),
+        ])
+        if not field:
+            return
+        patch_body: dict = {}
+        if field == "name":
+            val = self.prompt_input("Alarm Name", default=alarm["name"])
+            if not val:
+                return
+            patch_body["name"] = val
+        elif field == "time":
+            val = self.prompt_input("Alarm Time", default=alarm["time"], hint="24h HH:MM or 12h like 7:30am")
+            if not val:
+                return
+            patch_body["time"] = val
+        elif field == "days":
+            val = self._prompt_repeat_days()
+            if not val:
+                return
+            patch_body["days"] = val
+        elif field == "volume":
+            cur = "" if alarm.get("volume") is None else str(alarm["volume"])
+            val = self.prompt_input("Volume (0-50, blank to clear)", default=cur)
+            if val is None:
+                return
+            patch_body["volume"] = int(val) if val.strip() else None
+        elif field == "sources":
+            sources = self._prompt_alarm_sources()
+            if not sources:
+                return
+            patch_body["sources"] = sources
+            if len(sources) > 1:
+                patch_body["source_mode"] = self.prompt_choice("Multi-Source Selection Order", [
+                    ("shuffle", "Shuffle — pick a random source each trigger"),
+                    ("sequence", "Rotate — cycle through sources in order"),
+                ]) or alarm.get("source_mode", "shuffle")
+        self.send("PATCH", f"/api/alarms/{urllib.parse.quote(alarm['slug'])}", patch_body)
 
     def wizard_new_timer(self, quick_sleep: bool = False) -> None:
         if quick_sleep:
@@ -496,12 +558,13 @@ class TVApp:
         self.send("POST", "/api/timers", {"name": name, "duration": dur, "action": action, "target": target, "shuffle": shuffle})
 
     def wizard_new_preset(self) -> None:
-        name = self.prompt_input("Preset Name", hint="e.g. Chill Lofi, Morning Jazz")
+        name = self.prompt_input("Preset Name", hint="e.g. Chill Lofi, Morning Jazz, Severance")
         if not name:
             return
         action = self.prompt_choice("Preset Type", [
             ("spotify", "Spotify playlist / album / track"),
             ("youtube", "YouTube video / playlist"),
+            ("show", "TV Show / Movie deep link"),
             ("app", "TV App / HDMI Input"),
         ])
         if not action:
@@ -513,9 +576,14 @@ class TVApp:
         if action in ("spotify", "youtube"):
             sh = self.prompt_choice("Shuffle playlist?", [("no", "No"), ("yes", "Yes")])
             shuffle = sh == "yes"
+        fav_opts = [("yes", "Yes — show in homepage gallery"), ("no", "No")]
+        if action != "show":
+            fav_opts.reverse()
+        fav = self.prompt_choice("Pin to homepage Favorites?", fav_opts)
         vol_str = self.prompt_input("Volume (optional, 0-50)", default="") or ""
         self.send("POST", "/api/presets", {
             "name": name, "action": action, "target": target, "shuffle": shuffle,
+            "favorite": fav == "yes",
             "volume": int(vol_str) if vol_str.strip() else None,
         })
 
@@ -547,10 +615,13 @@ class TVApp:
             if time.monotonic() - self.last_refresh > 4.0:
                 self.refresh(full=False)
             self.draw()
-            ch = self.stdscr.getch()
+            try:
+                ch = self.stdscr.getch()
+            except KeyboardInterrupt:
+                break
             if ch == -1:
                 continue
-            if ch in (ord("q"), ord("Q")):
+            if ch in (3, ord("q"), ord("Q")):
                 break
             if ch == ord("\t"):
                 self.tab = (self.tab + 1) % len(self.TABS)
@@ -609,6 +680,9 @@ class TVApp:
                         self.send("POST", f"/api/{kind}", {"target": url})
                 elif ch == ord("a"):
                     self.wizard_new_preset()
+                elif ch == ord("f") and self.presets:
+                    p = self.presets[self.sel[1]]
+                    self.send("PATCH", f"/api/presets/{urllib.parse.quote(p['slug'])}", {"favorite": not p.get("favorite")})
                 elif ch == ord("d") and self.presets:
                     self.send("DELETE", f"/api/presets/{urllib.parse.quote(self.presets[self.sel[1]]['slug'])}")
 
@@ -619,6 +693,8 @@ class TVApp:
                     self.sel[2] = (self.sel[2] + 1) % len(self.alarms)
                 elif ch == ord("n"):
                     self.wizard_new_alarm()
+                elif ch == ord("E") and self.alarms:
+                    self.wizard_edit_alarm(self.alarms[self.sel[2]])
                 elif ch in (ord("e"), ord(" ")) and self.alarms:
                     a = self.alarms[self.sel[2]]
                     self.send("PATCH", f"/api/alarms/{urllib.parse.quote(a['slug'])}", {"enabled": not a.get("enabled")})
@@ -695,7 +771,7 @@ def build_parser(base_url: str) -> argparse.ArgumentParser:
     pa_add.add_argument("name")
     pa_add.add_argument("--time", required=True)
     pa_add.add_argument("--days", default="daily")
-    pa_add.add_argument("--action", choices=["spotify", "youtube", "app", "on", "off"], default="")
+    pa_add.add_argument("--action", choices=["spotify", "youtube", "show", "app", "on", "off"], default="")
     pa_add.add_argument("--target", default="")
     pa_add.add_argument("--spotify", default=None)
     pa_add.add_argument("--youtube", default=None)
@@ -711,6 +787,20 @@ def build_parser(base_url: str) -> argparse.ArgumentParser:
     pa_ren = asub.add_parser("rename")
     pa_ren.add_argument("old_name")
     pa_ren.add_argument("new_name")
+
+    pa_edit = asub.add_parser("edit")
+    pa_edit.add_argument("target_name")
+    pa_edit.add_argument("--name", default=None)
+    pa_edit.add_argument("--time", default=None)
+    pa_edit.add_argument("--days", default=None)
+    pa_edit.add_argument("--source", action="append", default=[])
+    pa_edit.add_argument("--source-mode", choices=["shuffle", "sequence"], default=None)
+    pa_edit.add_argument("--shuffle", action=argparse.BooleanOptionalAction, default=None)
+    pa_edit.add_argument("--volume", type=int, default=None)
+    pa_edit.add_argument("--clear-volume", action="store_true")
+    pa_edit.add_argument("--enable", action="store_true")
+    pa_edit.add_argument("--disable", action="store_true")
+
     for op in ("enable", "disable", "rm", "test"):
         p_op = asub.add_parser(op)
         p_op.add_argument("name")
@@ -723,7 +813,7 @@ def build_parser(base_url: str) -> argparse.ArgumentParser:
     pt_add = tsub.add_parser("add")
     pt_add.add_argument("name")
     pt_add.add_argument("--in", dest="duration", required=True)
-    pt_add.add_argument("--action", choices=["off", "on", "spotify", "youtube", "app"], default="off")
+    pt_add.add_argument("--action", choices=["off", "on", "spotify", "youtube", "show", "app"], default="off")
     pt_add.add_argument("--target", default="")
     pt_add.add_argument("--shuffle", action="store_true")
     pt_add.add_argument("--volume", type=int, default=None)
@@ -736,11 +826,12 @@ def build_parser(base_url: str) -> argparse.ArgumentParser:
     psub.add_parser("list")
     pp_add = psub.add_parser("add")
     pp_add.add_argument("name")
-    pp_add.add_argument("--action", choices=["spotify", "youtube", "app"], required=True)
+    pp_add.add_argument("--action", choices=["spotify", "youtube", "show", "app"], required=True)
     pp_add.add_argument("--target", required=True)
     pp_add.add_argument("--shuffle", action="store_true")
+    pp_add.add_argument("--favorite", action="store_true")
     pp_add.add_argument("--volume", type=int, default=None)
-    for op in ("run", "rm"):
+    for op in ("run", "rm", "favorite", "unfavorite"):
         p_op = psub.add_parser(op)
         p_op.add_argument("name")
 
@@ -831,7 +922,7 @@ def run_cli(args: argparse.Namespace, client: APIClient) -> int:
             if not alarms:
                 return done(True, d, "No alarms configured.")
             lines = [
-                f"[{'ON ' if a.get('enabled') else 'OFF'}] {a['name']} | {a['days']} @ {a['time']} | {format_alarm_sources(a)}"
+                f"[{'ON ' if a.get('enabled') else 'OFF'}] {a['name']} | {a['days']} @ {a.get('time_12h') or a['time']} | {format_alarm_sources(a)}"
                 + (f" vol={a['volume']}" if a.get("volume") is not None else "")
                 + (f" (next: {a['next_trigger']})" if a.get("next_trigger") else "")
                 for a in alarms
@@ -863,6 +954,34 @@ def run_cli(args: argparse.Namespace, client: APIClient) -> int:
             }))
         if args.acmd == "rename":
             return done(*client.call("PATCH", f"/api/alarms/{urllib.parse.quote(args.old_name)}", {"name": args.new_name}))
+        if args.acmd == "edit":
+            patch_body: dict = {}
+            if args.name is not None:
+                patch_body["name"] = args.name
+            if args.time is not None:
+                patch_body["time"] = args.time
+            if args.days is not None:
+                patch_body["days"] = args.days
+            if args.source_mode is not None:
+                patch_body["source_mode"] = args.source_mode
+            if args.source:
+                try:
+                    patch_body["sources"] = [parse_source_spec(s, default_shuffle=bool(args.shuffle)) for s in args.source]
+                except ValueError as exc:
+                    return done(False, {"error": str(exc)})
+            elif args.shuffle is not None:
+                patch_body["shuffle"] = args.shuffle
+            if args.clear_volume:
+                patch_body["volume"] = None
+            elif args.volume is not None:
+                patch_body["volume"] = args.volume
+            if args.enable:
+                patch_body["enabled"] = True
+            elif args.disable:
+                patch_body["enabled"] = False
+            if not patch_body:
+                return done(False, {"error": "Provide at least one field to update (e.g. --time, --days, --source, --volume, --name)"})
+            return done(*client.call("PATCH", f"/api/alarms/{urllib.parse.quote(args.target_name)}", patch_body))
         if args.acmd in ("enable", "disable"):
             return done(*client.call("PATCH", f"/api/alarms/{urllib.parse.quote(args.name)}", {"enabled": args.acmd == "enable"}))
         if args.acmd == "rm":
@@ -898,13 +1017,20 @@ def run_cli(args: argparse.Namespace, client: APIClient) -> int:
             presets = d.get("presets", [])
             if not presets:
                 return done(True, d, "No presets saved.")
-            lines = [f"{p['name']} | {format_source_summary(p)}" + (f" vol={p['volume']}" if p.get("volume") is not None else "") for p in presets]
+            lines = [
+                ("[fav] " if p.get("favorite") else "")
+                + f"{p['name']} | {format_source_summary(p)}"
+                + (f" vol={p['volume']}" if p.get("volume") is not None else "")
+                for p in presets
+            ]
             return done(True, d, "\n".join(lines))
         if args.pcmd == "add":
             return done(*client.call("POST", "/api/presets", {
                 "name": args.name, "action": args.action, "target": args.target,
-                "shuffle": args.shuffle, "volume": args.volume,
+                "shuffle": args.shuffle, "favorite": args.favorite, "volume": args.volume,
             }))
+        if args.pcmd in ("favorite", "unfavorite"):
+            return done(*client.call("PATCH", f"/api/presets/{urllib.parse.quote(args.name)}", {"favorite": args.pcmd == "favorite"}))
         if args.pcmd == "run":
             return done(*client.call("POST", f"/api/presets/{urllib.parse.quote(args.name)}/run", {}))
         if args.pcmd == "rm":
@@ -932,6 +1058,8 @@ def main() -> int:
             print("tv: interactive menu requires a TTY (run `tv --help` for CLI usage)", file=sys.stderr)
             return 1
         curses.wrapper(lambda stdscr: TVApp(stdscr, client).run())
+        return 0
+    except KeyboardInterrupt:
         return 0
     finally:
         client.close()
