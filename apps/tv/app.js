@@ -1220,12 +1220,331 @@
     );
   });
 
-  $("fav-prev").addEventListener("click", () => {
-    $("favorites-gallery").scrollBy({ left: -592, behavior: reducedMotion() ? "auto" : "smooth" });
-  });
-  $("fav-next").addEventListener("click", () => {
-    $("favorites-gallery").scrollBy({ left: 592, behavior: reducedMotion() ? "auto" : "smooth" });
-  });
+  const favMarquee = {
+    x: 0,
+    unitW: 0,
+    lastFavSig: "",
+    lastFavorites: [],
+    dragging: false,
+    moved: false,
+    dragPointerId: null,
+    pausedHover: false,
+    pausedFocus: false,
+    startX: 0,
+    startScrollX: 0,
+    lastMoveX: 0,
+    lastMoveTs: 0,
+    velocity: 0,
+    lastTick: 0,
+    suppressClickUntil: 0,
+    rafId: 0,
+    resizeTimer: 0,
+    initialized: false,
+  };
+
+  function applyFavMarqueeTransform() {
+    const rail = $("favorites-rail");
+    if (rail) {
+      rail.style.transform = `translate3d(${favMarquee.x}px, 0, 0)`;
+    }
+  }
+
+  function wrapFavMarqueeX() {
+    if (favMarquee.unitW <= 0) {
+      favMarquee.x = 0;
+      return;
+    }
+    while (favMarquee.x <= -favMarquee.unitW) favMarquee.x += favMarquee.unitW;
+    while (favMarquee.x > 0) favMarquee.x -= favMarquee.unitW;
+  }
+
+  function measureFavMarqueeUnit() {
+    const rail = $("favorites-rail");
+    if (!rail || !rail.childElementCount) {
+      favMarquee.unitW = 0;
+      return;
+    }
+    const gap = (window.innerWidth || 1280) <= 600 ? 12 : 16;
+    if (rail.scrollWidth > 0) {
+      favMarquee.unitW = (rail.scrollWidth + gap) / 2;
+    }
+    wrapFavMarqueeX();
+    applyFavMarqueeTransform();
+  }
+
+  function stepFavMarquee(ts) {
+    const dt = favMarquee.lastTick ? Math.min(0.05, Math.max(0, (ts - favMarquee.lastTick) / 1000)) : 0;
+    favMarquee.lastTick = ts;
+
+    const shelf = $("favorites-shelf");
+    if (shelf && !shelf.hidden && favMarquee.unitW > 0 && !favMarquee.dragging && dt > 0) {
+      if (Math.abs(favMarquee.velocity) > 8) {
+        favMarquee.x += favMarquee.velocity * dt;
+        favMarquee.velocity *= Math.pow(0.04, dt);
+        if (Math.abs(favMarquee.velocity) <= 8) favMarquee.velocity = 0;
+        wrapFavMarqueeX();
+        applyFavMarqueeTransform();
+      } else if (!reducedMotion() && !favMarquee.pausedHover && !favMarquee.pausedFocus && !document.hidden) {
+        favMarquee.x -= 34 * dt;
+        wrapFavMarqueeX();
+        applyFavMarqueeTransform();
+      }
+    }
+
+    favMarquee.rafId = window.requestAnimationFrame(stepFavMarquee);
+  }
+
+  function buildFavCard(p, isClone) {
+    const card = document.createElement("button");
+    card.type = "button";
+    card.className = "fav-card";
+    card.title = `Launch ${p.name}`;
+    if (isClone) {
+      card.tabIndex = -1;
+      card.setAttribute("aria-hidden", "true");
+    }
+
+    const placeholder = document.createElement("div");
+    placeholder.className = "fav-art-placeholder";
+    placeholder.textContent = formatSourceKind(p.action, p.kind);
+
+    if (p.thumbnail) {
+      const img = document.createElement("img");
+      img.className = "fav-art";
+      img.src = p.thumbnail;
+      img.alt = "";
+      img.draggable = false;
+      img.decoding = "async";
+      img.referrerPolicy = "no-referrer";
+      img.addEventListener("error", () => img.replaceWith(placeholder));
+      card.appendChild(img);
+    } else {
+      card.appendChild(placeholder);
+    }
+
+    const scrim = document.createElement("div");
+    scrim.className = "fav-scrim";
+    scrim.setAttribute("aria-hidden", "true");
+
+    const body = document.createElement("div");
+    body.className = "fav-body";
+    const title = document.createElement("div");
+    title.className = "fav-title";
+    title.textContent = p.name;
+    const sub = document.createElement("div");
+    sub.className = "fav-sub";
+    sub.textContent = p.author || p.title || formatSourceKind(p.action, p.kind);
+    body.append(title, sub);
+    card.append(scrim, body);
+
+    card.addEventListener("click", async () => {
+      card.disabled = true;
+      card.setAttribute("aria-busy", "true");
+      try {
+        await api(`/api/presets/${encodeURIComponent(p.slug)}/run`, {});
+      } finally {
+        card.disabled = false;
+        card.removeAttribute("aria-busy");
+      }
+    });
+    return card;
+  }
+
+  function renderFavoritesMarquee(favorites, forceRebuild = false) {
+    const shelf = $("favorites-shelf");
+    const gallery = $("favorites-gallery");
+    const rail = $("favorites-rail");
+    if (!shelf || !gallery || !rail) return;
+
+    favMarquee.lastFavorites = favorites;
+    if (!favorites.length) {
+      shelf.hidden = true;
+      rail.replaceChildren();
+      rail.style.transform = "";
+      favMarquee.lastFavSig = "";
+      favMarquee.x = 0;
+      favMarquee.unitW = 0;
+      favMarquee.velocity = 0;
+      return;
+    }
+
+    shelf.hidden = false;
+    const mobile = (window.innerWidth || 1280) <= 600;
+    const cardW = mobile ? 244 : 280;
+    const gap = mobile ? 12 : 16;
+    const step = cardW + gap;
+    const vpWidth = Math.max(320, gallery.clientWidth || window.innerWidth || 1280);
+    const vpBucket = `${mobile ? "m" : "d"}:${Math.ceil(vpWidth / 320)}`;
+    const favSig =
+      vpBucket +
+      "|" +
+      favorites
+        .map((p) =>
+          [p.slug || "", p.name || "", p.action || "", p.kind || "", p.thumbnail || "", p.author || "", p.title || ""].join("\x1f")
+        )
+        .join("\x1e");
+
+    if (!forceRebuild && favSig === favMarquee.lastFavSig && rail.childElementCount > 0) {
+      return;
+    }
+    favMarquee.lastFavSig = favSig;
+
+    const oneSetW = favorites.length * step;
+    const unitCopies = Math.max(1, Math.ceil((vpWidth + step) / Math.max(1, oneSetW)));
+    const totalCopies = unitCopies * 2;
+    const frag = document.createDocumentFragment();
+    for (let copyIdx = 0; copyIdx < totalCopies; copyIdx += 1) {
+      const isClone = copyIdx > 0;
+      for (const p of favorites) {
+        frag.appendChild(buildFavCard(p, isClone));
+      }
+    }
+    rail.replaceChildren(frag);
+
+    favMarquee.unitW = rail.scrollWidth > 0 ? (rail.scrollWidth + gap) / 2 : unitCopies * oneSetW;
+    wrapFavMarqueeX();
+    applyFavMarqueeTransform();
+    window.requestAnimationFrame(measureFavMarqueeUnit);
+  }
+
+  function initFavoritesMarquee() {
+    if (favMarquee.initialized) return;
+    favMarquee.initialized = true;
+    const gallery = $("favorites-gallery");
+    if (!gallery) return;
+
+    gallery.addEventListener("dragstart", (e) => e.preventDefault());
+    gallery.addEventListener(
+      "click",
+      (e) => {
+        if (performance.now() < favMarquee.suppressClickUntil) {
+          e.preventDefault();
+          e.stopPropagation();
+        }
+      },
+      true
+    );
+
+    gallery.addEventListener("pointerenter", (e) => {
+      if (e.pointerType !== "touch") favMarquee.pausedHover = true;
+    });
+    gallery.addEventListener("pointerleave", () => {
+      favMarquee.pausedHover = false;
+    });
+    gallery.addEventListener("focusin", (e) => {
+      favMarquee.pausedFocus = true;
+      const card = e.target && e.target.closest ? e.target.closest(".fav-card") : null;
+      if (card && favMarquee.unitW > 0) {
+        const gRect = gallery.getBoundingClientRect();
+        const cRect = card.getBoundingClientRect();
+        if (cRect.left < gRect.left + 12) {
+          favMarquee.x += gRect.left + 12 - cRect.left;
+          wrapFavMarqueeX();
+          applyFavMarqueeTransform();
+        } else if (cRect.right > gRect.right - 12) {
+          favMarquee.x -= cRect.right - (gRect.right - 12);
+          wrapFavMarqueeX();
+          applyFavMarqueeTransform();
+        }
+      }
+    });
+    gallery.addEventListener("focusout", (e) => {
+      if (!gallery.contains(e.relatedTarget)) favMarquee.pausedFocus = false;
+    });
+
+    gallery.addEventListener("pointerdown", (e) => {
+      if ((e.pointerType === "mouse" && e.button !== 0) || favMarquee.unitW <= 0) return;
+      favMarquee.dragging = true;
+      favMarquee.moved = false;
+      favMarquee.dragPointerId = e.pointerId;
+      favMarquee.startX = e.clientX;
+      favMarquee.startScrollX = favMarquee.x;
+      favMarquee.lastMoveX = e.clientX;
+      favMarquee.lastMoveTs = performance.now();
+      favMarquee.velocity = 0;
+    });
+
+    gallery.addEventListener("pointermove", (e) => {
+      if (!favMarquee.dragging || e.pointerId !== favMarquee.dragPointerId) return;
+      const dx = e.clientX - favMarquee.startX;
+      if (!favMarquee.moved && Math.abs(dx) > 6) {
+        favMarquee.moved = true;
+        gallery.classList.add("is-dragging");
+        try {
+          gallery.setPointerCapture(e.pointerId);
+        } catch {}
+      }
+      if (favMarquee.moved) {
+        const now = performance.now();
+        const dt = Math.max(0.004, (now - favMarquee.lastMoveTs) / 1000);
+        const instV = (e.clientX - favMarquee.lastMoveX) / dt;
+        favMarquee.velocity = Math.max(-2200, Math.min(2200, favMarquee.velocity * 0.45 + instV * 0.55));
+        favMarquee.lastMoveX = e.clientX;
+        favMarquee.lastMoveTs = now;
+        favMarquee.x = favMarquee.startScrollX + dx;
+        wrapFavMarqueeX();
+        applyFavMarqueeTransform();
+      }
+    });
+
+    const endDrag = (e) => {
+      if (!favMarquee.dragging) return;
+      if (e && e.pointerId != null && e.pointerId !== favMarquee.dragPointerId) return;
+      const wasMoved = favMarquee.moved;
+      const idleMs = performance.now() - favMarquee.lastMoveTs;
+      favMarquee.dragging = false;
+      favMarquee.moved = false;
+      favMarquee.dragPointerId = null;
+      gallery.classList.remove("is-dragging");
+      if (e && e.pointerId != null) {
+        try {
+          if (gallery.hasPointerCapture(e.pointerId)) gallery.releasePointerCapture(e.pointerId);
+        } catch {}
+      }
+      if (wasMoved) {
+        favMarquee.suppressClickUntil = performance.now() + 250;
+        if (idleMs > 90) favMarquee.velocity = 0;
+      } else {
+        favMarquee.velocity = 0;
+      }
+    };
+
+    window.addEventListener("pointerup", endDrag);
+    window.addEventListener("pointercancel", endDrag);
+    window.addEventListener("blur", () => {
+      favMarquee.pausedHover = false;
+      if (favMarquee.dragging) endDrag(null);
+    });
+
+    gallery.addEventListener(
+      "wheel",
+      (e) => {
+        if (favMarquee.unitW <= 0) return;
+        const delta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.shiftKey ? e.deltaY : 0;
+        if (!delta) return;
+        e.preventDefault();
+        favMarquee.velocity = 0;
+        favMarquee.x -= delta;
+        wrapFavMarqueeX();
+        applyFavMarqueeTransform();
+      },
+      { passive: false }
+    );
+
+    window.addEventListener("resize", () => {
+      window.clearTimeout(favMarquee.resizeTimer);
+      favMarquee.resizeTimer = window.setTimeout(() => {
+        if (favMarquee.lastFavorites.length) {
+          renderFavoritesMarquee(favMarquee.lastFavorites, false);
+          measureFavMarqueeUnit();
+        }
+      }, 120);
+    });
+
+    favMarquee.rafId = window.requestAnimationFrame(stepFavMarquee);
+  }
+
+  initFavoritesMarquee();
 
   function enterPresetEditMode(preset) {
     editingPresetSlug = preset.slug;
@@ -1496,76 +1815,8 @@
       }
     }
 
-    // Full-Width Favorites Sliding Gallery (visible across all tabs)
-    const favGallery = $("favorites-gallery");
-    favGallery.replaceChildren();
-    const favorites = presets.filter((p) => p.favorite);
-    $("fav-nav").hidden = !favorites.length;
-    if (!favorites.length) {
-      const emptyWrap = document.createElement("div");
-      emptyWrap.className = "favorites-empty";
-      const empty = document.createElement("div");
-      empty.className = "empty-state";
-      empty.textContent = "Star presets in Media & Presets to pin shows, apps, and playlists here.";
-      const goBtn = document.createElement("button");
-      goBtn.type = "button";
-      goBtn.className = "btn btn-secondary";
-      goBtn.textContent = "Open Media & Presets";
-      goBtn.addEventListener("click", () => selectTab("media", true));
-      emptyWrap.append(empty, goBtn);
-      favGallery.appendChild(emptyWrap);
-    } else {
-      for (const p of favorites) {
-        const card = document.createElement("button");
-        card.type = "button";
-        card.className = "fav-card";
-        card.title = `Launch ${p.name}`;
-
-        const placeholder = document.createElement("div");
-        placeholder.className = "fav-art-placeholder";
-        placeholder.textContent = formatSourceKind(p.action, p.kind);
-
-        if (p.thumbnail) {
-          const img = document.createElement("img");
-          img.className = "fav-art";
-          img.src = p.thumbnail;
-          img.alt = "";
-          img.decoding = "async";
-          img.referrerPolicy = "no-referrer";
-          img.addEventListener("error", () => img.replaceWith(placeholder));
-          card.appendChild(img);
-        } else {
-          card.appendChild(placeholder);
-        }
-
-        const scrim = document.createElement("div");
-        scrim.className = "fav-scrim";
-        scrim.setAttribute("aria-hidden", "true");
-
-        const body = document.createElement("div");
-        body.className = "fav-body";
-        const title = document.createElement("div");
-        title.className = "fav-title";
-        title.textContent = p.name;
-        const sub = document.createElement("div");
-        sub.className = "fav-sub";
-        sub.textContent = p.author || p.title || formatSourceKind(p.action, p.kind);
-        body.append(title, sub);
-        card.append(scrim, body);
-
-        card.addEventListener("click", async () => {
-          card.disabled = true;
-          card.setAttribute("aria-busy", "true");
-          try {
-            await api(`/api/presets/${encodeURIComponent(p.slug)}/run`, {});
-          } finally {
-            card.disabled = false;
-            card.removeAttribute("aria-busy");
-          }
-        });
-        favGallery.appendChild(card);
-      }
-    }
+    // Full-Width Favorites Auto-Sliding Marquee (visible across all tabs)
+    renderFavoritesMarquee(presets.filter((p) => p.favorite), false);
 
     // Alarms (with Design Guide Section 4 Switches, multi-source previews + native Rename Dialog)
     const alList = $("alarms-list");

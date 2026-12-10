@@ -776,55 +776,33 @@ kbd {
   margin-top: 6px;
 }
 
-/* Full-Width Favorites Sliding Gallery (All Tabs) */
+/* Full-Width Favorites Auto-Sliding Marquee (All Tabs) */
 .favorites-shelf {
   width: 100%;
-  overflow-x: clip;
-  padding: 24px 0 56px;
-  border-top: 1px solid var(--line);
-}
-.favorites-shelf-header {
-  max-width: 1080px;
-  margin: 0 auto 16px;
-  padding: 0 24px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-}
-.favorites-shelf-title {
-  font-family: var(--mono);
-  font-size: 12px;
-  font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.08em;
-  color: var(--muted);
+  overflow: hidden;
+  padding: 12px 0 48px;
 }
 .favorites-track {
+  width: 100%;
+  overflow: hidden;
+  padding: 6px 0;
+  cursor: grab;
+  user-select: none;
+  touch-action: pan-y;
+}
+.favorites-track.is-dragging {
+  cursor: grabbing;
+}
+.favorites-rail {
   display: flex;
   gap: 16px;
-  width: 100%;
-  overflow-x: auto;
-  scroll-snap-type: x proximity;
-  scroll-behavior: smooth;
-  padding: 4px max(24px, calc((100% - 1032px) / 2)) 12px;
-  scrollbar-width: thin;
-  scrollbar-color: var(--line-strong) transparent;
-}
-.favorites-empty {
-  max-width: 1080px;
-  width: 100%;
-  margin: 0 auto;
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 12px;
+  width: max-content;
+  will-change: transform;
 }
 .fav-card {
   position: relative;
   flex: 0 0 280px;
   aspect-ratio: 16 / 9;
-  scroll-snap-align: start;
   border-radius: var(--radius);
   overflow: hidden;
   background: var(--surface);
@@ -1107,8 +1085,7 @@ dialog.spotlight-dialog[open] { display: flex; flex-direction: column; }
   .metrics-grid { grid-template-columns: minmax(0, 1fr); gap: 24px; }
   .form-row, .form-inline { grid-template-columns: minmax(0, 1fr); }
   .spotlight-option { gap: 12px; }
-  .favorites-shelf-header { padding: 0 16px; }
-  .favorites-track { padding: 4px 16px 12px; gap: 12px; }
+  .favorites-rail { gap: 12px; }
   .fav-card { flex-basis: 244px; }
   .toast-container { width: 100%; padding: 12px; }
   .toast-container.is-resting { max-height: 72px; }
@@ -1119,7 +1096,6 @@ dialog.spotlight-dialog[open] { display: flex; flex-direction: column; }
   .dropdown-item, .dropdown-empty { min-height: 44px; padding-top: 10px; padding-bottom: 10px; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .favorites-track { scroll-behavior: auto; }
   .fav-card, .fav-art, .toast, .toast-container, .tab-viewport.is-settling, .tab-viewport.is-settling > .tab-panel, .spinner {
     animation: none;
     transition: none;

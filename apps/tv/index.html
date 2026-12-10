@@ -545,19 +545,10 @@
   </div>
 </main>
 
-<section class="favorites-shelf" id="favorites-shelf" aria-label="Favorites">
-  <div class="favorites-shelf-header">
-    <h2 class="favorites-shelf-title">Favorites</h2>
-    <div class="row-wrap" id="fav-nav" hidden>
-      <button type="button" id="fav-prev" class="btn-icon" aria-label="Scroll favorites left" title="Scroll left">
-        <svg class="icon" aria-hidden="true" focusable="false"><use href="#lucide-chevron-left"></use></svg>
-      </button>
-      <button type="button" id="fav-next" class="btn-icon" aria-label="Scroll favorites right" title="Scroll right">
-        <svg class="icon" aria-hidden="true" focusable="false"><use href="#lucide-chevron-right"></use></svg>
-      </button>
-    </div>
+<section class="favorites-shelf" id="favorites-shelf" aria-label="Favorites" hidden>
+  <div id="favorites-gallery" class="favorites-track" aria-label="Favorite presets and shows">
+    <div id="favorites-rail" class="favorites-rail"></div>
   </div>
-  <div id="favorites-gallery" class="favorites-track" aria-label="Favorite presets and shows"></div>
 </section>
 
 <!-- Native Modal: Toast History -->
