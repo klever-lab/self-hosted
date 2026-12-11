@@ -23,11 +23,11 @@ Guaranine owns the Kubernetes platform. This repository owns the applications.
   and 24/7 alarm/timer scheduler (`tv.tail3a78b9.ts.net`), paired with the `tv` shell
   CLI/TUI (`apps/tv/cli.py`), sending Roku ECP commands through `grafana-pi`'s
   socket-activated proxy.
-- **klever.lol Mail (`apps/mail`):** self-hosted [Mailflare](https://github.com/hieunc229/mailflare)
-  email server and webmail for `@klever.lol` behind private Tailscale HTTPS,
-  receiving inbound mail through Cloudflare Email Routing + an HMAC-signed
-  Cloudflare Tunnel relay (`^/api/inbound$` only, zero open SMTP ports) and
-  sending via Resend (or any pluggable TLS SMTP relay). Managed with `./mail`.
+- **klever.lol Mail (`apps/mail`):** self-hosted [Stalwart Mail Server](https://stalw.art/)
+  and [Roundcube](https://roundcube.net/) webmail for `@klever.lol` behind private
+  Tailscale HTTPS (`:443` Roundcube, `:8443` Stalwart Admin/JMAP), receiving inbound
+  mail through Cloudflare Email Routing + an HMAC-signed Cloudflare Tunnel bridge
+  (`^/inbound$` only, zero open SMTP ports) and sending via Resend. Managed with `./mail`.
 
 Each application has its own namespace, storage, access policies, and deployment.
 Deployments use digest-pinned upstream images on existing workers.

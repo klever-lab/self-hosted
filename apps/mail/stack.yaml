@@ -10,38 +10,78 @@ metadata:
 ---
 apiVersion: v1
 kind: PersistentVolumeClaim
-metadata: {name: data}
+metadata: {name: stalwart-data}
 spec:
   accessModes: [ReadWriteOnce]
   resources: {requests: {storage: 5Gi}}
 ---
 apiVersion: v1
-kind: Service
-metadata: {name: mail}
+kind: PersistentVolumeClaim
+metadata: {name: roundcube-data}
 spec:
-  selector: {app: mail}
+  accessModes: [ReadWriteOnce]
+  resources: {requests: {storage: 1Gi}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: stalwart}
+spec:
+  selector: {app: stalwart}
   ports:
-    - {name: http, port: 3000, targetPort: 3000}
+    - {name: http, port: 8080, targetPort: 8080}
+    - {name: imap, port: 143, targetPort: 143}
+    - {name: submission, port: 587, targetPort: 587}
+    - {name: sieve, port: 4190, targetPort: 4190}
+    - {name: smtp-internal, port: 25, targetPort: 25}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: roundcube}
+spec:
+  selector: {app: roundcube}
+  ports:
+    - {name: http, port: 8000, targetPort: 8000}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: mail-inbound-bridge}
+spec:
+  selector: {app: mail-inbound-bridge}
+  ports:
+    - {name: http, port: 8081, targetPort: 8081}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
-metadata: {name: mail}
+metadata: {name: stalwart}
 spec:
-  podSelector: {matchLabels: {app: mail}}
+  podSelector: {matchLabels: {app: stalwart}}
   policyTypes: [Ingress, Egress]
   ingress:
     - from:
         - podSelector: {matchLabels: {app: edge}}
-        - podSelector: {matchLabels: {app: mail-inbound-tunnel}}
+      ports: [{protocol: TCP, port: 8080}]
+    - from:
+        - podSelector: {matchLabels: {app: roundcube}}
+      ports:
+        - {protocol: TCP, port: 143}
+        - {protocol: TCP, port: 587}
+        - {protocol: TCP, port: 4190}
+    - from:
+        - podSelector: {matchLabels: {app: mail-inbound-bridge}}
+      ports: [{protocol: TCP, port: 25}]
+    - from:
         - namespaceSelector: {}
           podSelector: {matchLabels: {'mail.klever.lol/client': 'true'}}
-      ports: [{protocol: TCP, port: 3000}]
+      ports:
+        - {protocol: TCP, port: 587}
+        - {protocol: TCP, port: 8080}
   egress:
     - to:
         - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: kube-system}}
           podSelector: {matchLabels: {k8s-app: kube-dns}}
       ports: [{protocol: UDP, port: 53}, {protocol: TCP, port: 53}]
-    # Public internet HTTPS (Resend API / Cloudflare Email / DoH DNS checks) and TLS SMTP relays.
+    # Public internet HTTPS (Stalwart web UI asset / DNS / relay APIs) and TLS SMTP relays (465/587).
+    # Direct outbound port 25 is intentionally omitted.
     - to:
         - ipBlock:
             cidr: 0.0.0.0/0
@@ -53,23 +93,191 @@ spec:
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
+metadata: {name: roundcube}
+spec:
+  podSelector: {matchLabels: {app: roundcube}}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector: {matchLabels: {app: edge}}
+      ports: [{protocol: TCP, port: 8000}]
+  egress:
+    - to:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: kube-system}}
+          podSelector: {matchLabels: {k8s-app: kube-dns}}
+      ports: [{protocol: UDP, port: 53}, {protocol: TCP, port: 53}]
+    - to: [{podSelector: {matchLabels: {app: stalwart}}}]
+      ports:
+        - {protocol: TCP, port: 143}
+        - {protocol: TCP, port: 587}
+        - {protocol: TCP, port: 4190}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: mail-inbound-bridge}
+spec:
+  podSelector: {matchLabels: {app: mail-inbound-bridge}}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector: {matchLabels: {app: mail-inbound-tunnel}}
+      ports: [{protocol: TCP, port: 8081}]
+  egress:
+    - to:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: kube-system}}
+          podSelector: {matchLabels: {k8s-app: kube-dns}}
+      ports: [{protocol: UDP, port: 53}, {protocol: TCP, port: 53}]
+    - to: [{podSelector: {matchLabels: {app: stalwart}}}]
+      ports: [{protocol: TCP, port: 25}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
 metadata: {name: edge-upstream}
 spec:
   podSelector: {matchLabels: {app: edge}}
   policyTypes: [Egress]
   egress:
-    - to: [{podSelector: {matchLabels: {app: mail}}}]
-      ports: [{protocol: TCP, port: 3000}]
+    - to: [{podSelector: {matchLabels: {app: roundcube}}}]
+      ports: [{protocol: TCP, port: 8000}]
+    - to: [{podSelector: {matchLabels: {app: stalwart}}}]
+      ports: [{protocol: TCP, port: 8080}]
 ---
 apiVersion: apps/v1
 kind: Deployment
-metadata: {name: mail}
+metadata: {name: stalwart}
 spec:
   replicas: 1
   strategy: {type: Recreate}
-  selector: {matchLabels: {app: mail}}
+  selector: {matchLabels: {app: stalwart}}
   template:
-    metadata: {labels: {app: mail}}
+    metadata: {labels: {app: stalwart}}
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 2000
+        runAsGroup: 2000
+        fsGroup: 2000
+        fsGroupChangePolicy: OnRootMismatch
+        supplementalGroupsPolicy: Strict
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: stalwart
+          image: docker.io/stalwartlabs/stalwart:v1.2.4-alpine@sha256:6f321a2b1f34e061f000c13e4da5692178d705d8c7871e4abceff0f939d76237
+          env:
+            - {name: TZ, value: America/New_York}
+          ports:
+            - {name: http, containerPort: 8080}
+            - {name: imap, containerPort: 143}
+            - {name: submission, containerPort: 587}
+            - {name: sieve, containerPort: 4190}
+            - {name: smtp, containerPort: 25}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+              add: [NET_BIND_SERVICE]
+          resources:
+            requests: {cpu: 50m, memory: 192Mi}
+            limits: {cpu: '1', memory: 768Mi}
+          startupProbe:
+            httpGet: {path: /healthz/live, port: 8080}
+            periodSeconds: 3
+            failureThreshold: 30
+          readinessProbe:
+            httpGet: {path: /healthz/live, port: 8080}
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet: {path: /healthz/live, port: 8080}
+            periodSeconds: 30
+            timeoutSeconds: 5
+          volumeMounts:
+            - {name: data, mountPath: /var/lib/stalwart, subPath: data}
+            - {name: data, mountPath: /etc/stalwart, subPath: etc}
+            - {name: tmp, mountPath: /tmp}
+      volumes:
+        - {name: data, persistentVolumeClaim: {claimName: stalwart-data}}
+        - {name: tmp, emptyDir: {sizeLimit: 64Mi}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: roundcube}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app: roundcube}}
+  template:
+    metadata: {labels: {app: roundcube}}
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 33
+        runAsGroup: 33
+        fsGroup: 33
+        fsGroupChangePolicy: OnRootMismatch
+        supplementalGroupsPolicy: Strict
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: roundcube
+          image: docker.io/roundcube/roundcubemail:1.7.7-apache-nonroot@sha256:4f4363002b21da091675ba63e50963f2b706051218c76baf4ebd7e0c37e93e78
+          env:
+            - {name: TZ, value: America/New_York}
+            - {name: ROUNDCUBEMAIL_DB_TYPE, value: sqlite}
+            - {name: ROUNDCUBEMAIL_DEFAULT_HOST, value: stalwart}
+            - {name: ROUNDCUBEMAIL_DEFAULT_PORT, value: '143'}
+            - {name: ROUNDCUBEMAIL_SMTP_SERVER, value: stalwart}
+            - {name: ROUNDCUBEMAIL_SMTP_PORT, value: '587'}
+            - {name: ROUNDCUBEMAIL_USERNAME_DOMAIN, value: klever.lol}
+            - {name: ROUNDCUBEMAIL_PLUGINS, value: 'archive,zipdownload,managesieve'}
+            - {name: ROUNDCUBEMAIL_LOCALE, value: ''}
+            - name: ROUNDCUBEMAIL_DES_KEY
+              valueFrom: {secretKeyRef: {name: mail-secrets, key: roundcube-des-key}}
+          ports: [{name: http, containerPort: 8000}]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          resources:
+            requests: {cpu: 25m, memory: 96Mi}
+            limits: {cpu: '500m', memory: 384Mi}
+          startupProbe:
+            tcpSocket: {port: 8000}
+            periodSeconds: 3
+            failureThreshold: 30
+          readinessProbe:
+            tcpSocket: {port: 8000}
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            tcpSocket: {port: 8000}
+            periodSeconds: 30
+            timeoutSeconds: 5
+          volumeMounts:
+            - {name: db, mountPath: /var/roundcube/db}
+            - {name: config, mountPath: /var/roundcube/config/klever.inc.php, subPath: roundcube-klever.inc.php, readOnly: true}
+            - {name: webroot, mountPath: /var/www/html}
+            - {name: tmp, mountPath: /tmp}
+            - {name: apache-run, mountPath: /var/run/apache2}
+            - {name: apache-lock, mountPath: /var/lock/apache2}
+      volumes:
+        - {name: db, persistentVolumeClaim: {claimName: roundcube-data}}
+        - {name: config, configMap: {name: roundcube-config}}
+        - {name: webroot, emptyDir: {sizeLimit: 256Mi}}
+        - {name: tmp, emptyDir: {sizeLimit: 64Mi}}
+        - {name: apache-run, emptyDir: {sizeLimit: 8Mi}}
+        - {name: apache-lock, emptyDir: {sizeLimit: 8Mi}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: mail-inbound-bridge}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: mail-inbound-bridge}}
+  template:
+    metadata: {labels: {app: mail-inbound-bridge}}
     spec:
       automountServiceAccountToken: false
       securityContext:
@@ -77,49 +285,34 @@ spec:
         runAsUser: 1000
         runAsGroup: 1000
         fsGroup: 1000
-        fsGroupChangePolicy: OnRootMismatch
         supplementalGroupsPolicy: Strict
         seccompProfile: {type: RuntimeDefault}
       containers:
-        - name: mailflare
-          image: ghcr.io/hieunc229/mailflare:0.6.0@sha256:5e5195ff08d70f54978f3751a02a14516afcbe986d9779a5eaed5b2fb88c89f8
+        - name: bridge
+          image: docker.io/library/python:3.13-slim@sha256:e48f59cdba69a3cbd9ed2cf0f348d90d45a8d350d98134cf1070bc106ee9ed90
+          command: [python3, -u, /app/bridge.py]
           env:
-            - {name: TZ, value: America/New_York}
-            - {name: HOST, value: '0.0.0.0'}
-            - {name: PORT, value: '3000'}
-            - {name: DATA_DIR, value: /data}
-            - {name: SMTP_INBOUND_PORT, value: '0'}
-            - {name: TRUST_PROXY, value: '1'}
-            - {name: INBOUND_REQUIRE_SIGNED_HEADERS, value: '1'}
-            - {name: MAX_HTTP_HEADER_SIZE, value: '65536'}
-            - {name: CF_EMAIL_WORKER_NAME, value: klever-mail-relay}
-          envFrom:
-            - secretRef: {name: mail-secrets}
-          ports: [{name: http, containerPort: 3000}]
+            - {name: MAIL_DOMAIN, value: klever.lol}
+            - {name: STALWART_SMTP_HOST, value: stalwart}
+            - {name: STALWART_SMTP_PORT, value: '25'}
+            - {name: PYTHONDONTWRITEBYTECODE, value: '1'}
+          ports: [{name: http, containerPort: 8081}]
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
             capabilities: {drop: [ALL]}
           resources:
-            requests: {cpu: 50m, memory: 256Mi}
-            limits: {cpu: '1', memory: 768Mi}
-          startupProbe:
-            httpGet: {path: /api/setup/status, port: 3000}
-            periodSeconds: 3
-            failureThreshold: 40
-          readinessProbe:
-            httpGet: {path: /api/setup/status, port: 3000}
-            periodSeconds: 10
-            timeoutSeconds: 5
-          livenessProbe:
-            httpGet: {path: /api/setup/status, port: 3000}
-            periodSeconds: 30
-            timeoutSeconds: 5
+            requests: {cpu: 10m, memory: 32Mi}
+            limits: {cpu: 250m, memory: 128Mi}
+          readinessProbe: {httpGet: {path: /healthz, port: 8081}, periodSeconds: 10}
+          livenessProbe: {httpGet: {path: /healthz, port: 8081}, periodSeconds: 30}
           volumeMounts:
-            - {name: data, mountPath: /data}
-            - {name: next-cache, mountPath: /app/.next-node/cache}
-            - {name: tmp, mountPath: /tmp}
+            - {name: app, mountPath: /app, readOnly: true}
+            - {name: secrets, mountPath: /etc/bridge-secrets, readOnly: true}
       volumes:
-        - {name: data, persistentVolumeClaim: {claimName: data}}
-        - {name: next-cache, emptyDir: {sizeLimit: 64Mi}}
-        - {name: tmp, emptyDir: {sizeLimit: 64Mi}}
+        - {name: app, configMap: {name: mail-bridge}}
+        - name: secrets
+          secret:
+            secretName: mail-secrets
+            defaultMode: 0440
+            items: [{key: inbound-webhook-secret, path: inbound-webhook-secret}]

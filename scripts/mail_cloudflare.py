@@ -12,9 +12,9 @@ from friends_vpn_cloudflare import Cloudflare, CloudflareError, account_path, on
 
 ZONE = 'klever.lol'
 INBOUND_HOST = 'mail-inbound.klever.lol'
-INBOUND_URL = 'https://' + INBOUND_HOST
-INBOUND_PATH_REGEX = '^/api/inbound$'
-ORIGIN = 'http://mail:3000'
+INBOUND_URL = 'https://' + INBOUND_HOST + '/inbound'
+INBOUND_PATH_REGEX = '^/inbound$'
+ORIGIN = 'http://mail-inbound-bridge:8081'
 TUNNEL_NAME = 'klever-mail-inbound'
 APP_NAME = 'Klever Mail Inbound Relay'
 POLICY_NAME = 'Klever Mail Inbound Service Token'
@@ -241,7 +241,7 @@ def setup_inbound(api, *, webhook_secret, worker_source, existing_state=None):
         worker_source,
         script_name=WORKER_NAME,
         bindings=[
-            {'type': 'plain_text', 'name': 'MAILFLARE_URL', 'text': INBOUND_URL},
+            {'type': 'plain_text', 'name': 'INBOUND_URL', 'text': INBOUND_URL},
             {'type': 'secret_text', 'name': 'INBOUND_WEBHOOK_SECRET', 'text': webhook_secret.strip()},
             {'type': 'secret_text', 'name': 'CF_ACCESS_CLIENT_ID', 'text': service_token['client_id']},
             {'type': 'secret_text', 'name': 'CF_ACCESS_CLIENT_SECRET', 'text': service_token['client_secret']},
@@ -252,7 +252,7 @@ def setup_inbound(api, *, webhook_secret, worker_source, existing_state=None):
         'PUT',
         f'/zones/{zone_id}/email/routing/rules/catch_all',
         {
-            'name': 'Route klever.lol to Mailflare on Guaranine',
+            'name': 'Route klever.lol to Stalwart on Guaranine',
             'enabled': True,
             'matchers': [{'type': 'all'}],
             'actions': [{'type': 'worker', 'value': [WORKER_NAME]}],

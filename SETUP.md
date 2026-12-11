@@ -300,13 +300,16 @@ updating the fork, validate it and update the pinned commit here together.
 
 ## klever.lol Mail
 
-Manage the Mailflare deployment, Cloudflare Email Routing relay, and Resend
-outbound DNS records with `./mail`. See [klever.lol Mail operations](docs/mail.md)
-for required Cloudflare token permissions, Mailflare initial `/setup`, and
-in-cluster workload API access.
+Manage the Stalwart + Roundcube deployment, `@klever.lol` mailbox minting,
+Cloudflare Email Routing relay, and Resend outbound DNS records with `./mail`.
+See [klever.lol Mail operations](docs/mail.md) for required Cloudflare token
+permissions, outbound Resend relay setup in Stalwart, and in-cluster SMTP/JMAP
+access for Guaranine workloads.
 
 ```bash
 ./mail deploy
+./mail capture-admin
+./mail mint kian
 ./mail setup-cloudflare
 ./mail setup-resend
 ./mail deploy

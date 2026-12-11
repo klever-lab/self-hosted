@@ -4,3 +4,8 @@ namespace: mail
 resources:
   - stack.yaml
   - ../../components/edge
+configMapGenerator:
+  - name: mail-bridge
+    files: [bridge.py]
+  - name: roundcube-config
+    files: [roundcube-klever.inc.php]

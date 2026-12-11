@@ -54,8 +54,8 @@ spec:
         - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: kube-system}}
           podSelector: {matchLabels: {k8s-app: kube-dns}}
       ports: [{protocol: UDP, port: 53}, {protocol: TCP, port: 53}]
-    - to: [{podSelector: {matchLabels: {app: mail}}}]
-      ports: [{protocol: TCP, port: 3000}]
+    - to: [{podSelector: {matchLabels: {app: mail-inbound-bridge}}}]
+      ports: [{protocol: TCP, port: 8081}]
     # Cloudflare regional IPv4 edges for the HTTP/2 tunnel.
     - to:
         - ipBlock: {cidr: 198.41.192.0/24}

@@ -211,11 +211,24 @@ def vpn(cfg):
 
 
 def gateway(cfg, app):
-    upstream = {'qbittorrent': 'http://qbittorrent:8080', 'calibre-web': 'http://127.0.0.1:8080',
-                'sabnzbd': 'http://sabnzbd:8080', 'tv': 'http://tv:8080', 'mail': 'http://mail:3000'}[app]
-    serve = {'TCP': {'443': {'HTTPS': True}},
-             'Web': {'${TS_CERT_DOMAIN}:443': {'Handlers': {'/': {'Proxy': upstream}}}},
-             'AllowFunnel': {'${TS_CERT_DOMAIN}:443': False}}
+    if app == 'mail':
+        serve = {
+            'TCP': {'443': {'HTTPS': True}, '8443': {'HTTPS': True}},
+            'Web': {
+                '${TS_CERT_DOMAIN}:443': {'Handlers': {'/': {'Proxy': 'http://roundcube:8000'}}},
+                '${TS_CERT_DOMAIN}:8443': {'Handlers': {'/': {'Proxy': 'http://stalwart:8080'}}},
+            },
+            'AllowFunnel': {
+                '${TS_CERT_DOMAIN}:443': False,
+                '${TS_CERT_DOMAIN}:8443': False,
+            },
+        }
+    else:
+        upstream = {'qbittorrent': 'http://qbittorrent:8080', 'calibre-web': 'http://127.0.0.1:8080',
+                    'sabnzbd': 'http://sabnzbd:8080', 'tv': 'http://tv:8080'}[app]
+        serve = {'TCP': {'443': {'HTTPS': True}},
+                 'Web': {'${TS_CERT_DOMAIN}:443': {'Handlers': {'/': {'Proxy': upstream}}}},
+                 'AllowFunnel': {'${TS_CERT_DOMAIN}:443': False}}
     return {'apiVersion': 'v1', 'kind': 'ConfigMap',
             'metadata': {'name': 'edge-config', 'namespace': app},
             'data': {'hostname': cfg['hostnames'][app], 'serve.json': json.dumps(serve)}}
@@ -367,9 +380,13 @@ def deploy(cfg, selected):
             continue
         if app == 'mail':
             import mail as mail_cli
-            mail_env = mail_cli.build_mail_secret_env(cfg)
-            fingerprints[app] = hashlib.sha256(json.dumps(mail_env, sort_keys=True).encode()).hexdigest()
-            apply([secret('mail', 'mail-secrets', mail_env)])
+            mail_sec = mail_cli.build_mail_secret_data()
+            fingerprints[app] = hashlib.sha256(
+                json.dumps(mail_sec, sort_keys=True).encode()
+                + (ROOT / 'apps/mail/bridge.py').read_bytes()
+                + (ROOT / 'apps/mail/roundcube-klever.inc.php').read_bytes()
+            ).hexdigest()
+            apply([secret('mail', 'mail-secrets', mail_sec)])
             apply([gateway(cfg, app)])
             enroll(app)
             continue
@@ -430,8 +447,9 @@ def backup(cfg):
     destination = STATE / 'backups' / datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
     destination.mkdir(mode=0o700, parents=True)
     deployments = json.loads(kube('get', 'deployments', '--all-namespaces', '-o', 'json').stdout)['items']
-    apps = [app for app in APPS if any(obj['metadata']['name'] == app and
-            obj['metadata']['namespace'] == app for obj in deployments)]
+    apps = [app for app in APPS if any(
+            obj['metadata']['namespace'] == app and obj['metadata']['name'] in (app, 'stalwart')
+            for obj in deployments)]
     suspended = {}
     replicas = {}
     maintenance = []
@@ -448,10 +466,15 @@ def backup(cfg):
                 if job['status'].get('active'):
                     kube('-n', app, 'wait', '--for=condition=complete', 'job/' + job['metadata']['name'], '--timeout=120s')
         for app in apps:
-            deployment = json.loads(kube('-n', app, 'get', 'deployment', app, '-o', 'json').stdout)
-            replicas[app] = deployment['spec']['replicas']
-            kube('-n', app, 'scale', 'deployment/' + app, '--replicas=0')
-            kube('-n', app, 'wait', '--for=delete', 'pod', '-l', 'app=' + app, '--timeout=180s')
+            dep_names = [
+                obj['metadata']['name'] for obj in deployments
+                if obj['metadata']['namespace'] == app and obj['metadata']['name'] in (app, 'stalwart', 'roundcube')
+            ]
+            for dep_name in dep_names:
+                deployment = json.loads(kube('-n', app, 'get', 'deployment', dep_name, '-o', 'json').stdout)
+                replicas[(app, dep_name)] = deployment['spec']['replicas']
+                kube('-n', app, 'scale', 'deployment/' + dep_name, '--replicas=0')
+                kube('-n', app, 'wait', '--for=delete', 'pod', '-l', 'app=' + dep_name, '--timeout=180s')
         for name in ('config.json', 'access.json', 'qbittorrent-wireguard.conf'):
             source = STATE / name if name != 'qbittorrent-wireguard.conf' else Path(cfg['wireguard_profile'])
             private_file(destination / name, source.read_text())
@@ -469,10 +492,17 @@ def backup(cfg):
                 names += ['wireguard']
             state = kube('-n', app, 'get', 'secret', *names, '--ignore-not-found', '-o', 'json').stdout.decode()
             private_file(destination / (app + '-secrets.json'), state)
-            deployment = json.loads(kube('-n', app, 'get', 'deployment', app, '-o', 'json').stdout)
-            volumes = {volume['name']: volume['persistentVolumeClaim']['claimName']
-                       for volume in deployment['spec']['template']['spec']['volumes']
-                       if volume['name'] in ('config', 'library', 'data')}
+            volumes = {}
+            dep_names = [
+                obj['metadata']['name'] for obj in deployments
+                if obj['metadata']['namespace'] == app and obj['metadata']['name'] in (app, 'stalwart', 'roundcube')
+            ]
+            for dep_name in dep_names:
+                deployment = json.loads(kube('-n', app, 'get', 'deployment', dep_name, '-o', 'json').stdout)
+                for volume in deployment['spec']['template']['spec']['volumes']:
+                    if volume['name'] in ('config', 'library', 'data', 'db') and 'persistentVolumeClaim' in volume:
+                        vol_key = f'{dep_name}-{volume["name"]}' if app == 'mail' else volume['name']
+                        volumes[vol_key] = volume['persistentVolumeClaim']['claimName']
             pod_name = 'state-backup-' + secrets.token_hex(3)
             pod = {'apiVersion': 'v1', 'kind': 'Pod', 'metadata': {'name': pod_name, 'namespace': app},
                 'spec': {'restartPolicy': 'Never', 'automountServiceAccountToken': False,
@@ -511,14 +541,14 @@ def backup(cfg):
             result = kube('-n', app, 'delete', 'pod', name, '--ignore-not-found', '--wait=false', check=False)
             if result.returncode:
                 restore_errors.append(f'{app}: remove temporary backup pod')
-        for app, count in replicas.items():
-            result = kube('-n', app, 'scale', 'deployment/' + app, '--replicas=' + str(count), check=False)
+        for (app, dep_name), count in replicas.items():
+            result = kube('-n', app, 'scale', 'deployment/' + dep_name, '--replicas=' + str(count), check=False)
             if result.returncode:
-                restore_errors.append(f'{app}: restore application replicas')
+                restore_errors.append(f'{app}/{dep_name}: restore application replicas')
             elif count:
-                result = kube('-n', app, 'rollout', 'status', 'deployment/' + app, '--timeout=180s', check=False)
+                result = kube('-n', app, 'rollout', 'status', 'deployment/' + dep_name, '--timeout=180s', check=False)
                 if result.returncode:
-                    restore_errors.append(f'{app}: wait for restored application readiness')
+                    restore_errors.append(f'{app}/{dep_name}: wait for restored application readiness')
         if not restore_errors:
             for app, was_suspended in suspended.items():
                 result = kube('-n', app, 'patch', 'cronjob', 'book-importer', '--type=merge',
