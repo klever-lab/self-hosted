@@ -55,6 +55,8 @@ All operator secrets live outside Git under
 - `cloudflare.json` — provisioned Cloudflare Tunnel, Access Application,
   Service Token, and Worker metadata
 - `cloudflare-tunnel-token` — `cloudflared` connector token synced to `Secret/mail-tunnel`
+- `terraform.tfstate` and `terraform.tfvars.json` — local Terraform state and
+  generated input variables for `apps/mail/terraform/` (mode `0600`, outside Git)
 - `resend-api-key` — Resend API key (stays on operator machine)
 - `outbound.json` — Resend verification status and SMTP relay details
 
@@ -73,6 +75,7 @@ Create a dedicated scoped Cloudflare Account API Token (keep it separate from
 | Account | Access: Service Tokens | Edit |
 | Account | Workers Scripts | Edit |
 | `klever.lol` zone | Email Routing Rules | Edit |
+| `klever.lol` zone | Zone Settings | Edit |
 | `klever.lol` zone | DNS | Edit |
 | `klever.lol` zone | Zone | Read |
 
@@ -85,11 +88,13 @@ Create a dedicated scoped Cloudflare Account API Token (keep it separate from
    ./mail status
    ```
 
-2. Capture Stalwart's initial bootstrap admin password and mint your first
-   `@klever.lol` mailbox:
+2. Bootstrap Stalwart programmatically for `klever.lol` (sets RocksDB storage,
+   stdout logging, internal IMAP `:143` / submission `:587` listeners, auth,
+   and edge-delegated SPF/DMARC verification) and mint your first `@klever.lol`
+   mailbox:
 
    ```bash
-   ./mail capture-admin
+   ./mail bootstrap
    ./mail mint kian
    ```
 
@@ -97,30 +102,33 @@ Create a dedicated scoped Cloudflare Account API Token (keep it separate from
    printed `@klever.lol` address and password (or open Stalwart Admin at
    `https://mail.<your-tailnet>.ts.net:8443/admin`).
 
-3. Save your scoped Cloudflare API token and provision Email Routing, the
-   `klever-mail-relay` Worker, Access Service Token, and Tunnel:
+3. Save your scoped Cloudflare API token and free [Resend](https://resend.com)
+   API key outside Git with mode `0600`:
 
    ```bash
    install -m 0600 /dev/null ~/.local/state/self-hosted/mail/cloudflare-api-token
-   # paste token into ~/.local/state/self-hosted/mail/cloudflare-api-token
-   ./mail setup-cloudflare
-   ./mail deploy
+   install -m 0600 /dev/null ~/.local/state/self-hosted/mail/resend-api-key
+   # paste each token into its file
    ```
 
-4. Create a free [Resend](https://resend.com) account and API key, save it to
-   `~/.local/state/self-hosted/mail/resend-api-key` (mode `0600`), sync the
-   DKIM/SPF/DMARC records into Cloudflare, and verify `klever.lol`:
+4. Plan and apply the Cloudflare + Resend infrastructure via Terraform
+   (`apps/mail/terraform/`, pinned `cloudflare/cloudflare = 5.30.0`):
 
    ```bash
-   install -m 0600 /dev/null ~/.local/state/self-hosted/mail/resend-api-key
-   # paste Resend API key into ~/.local/state/self-hosted/mail/resend-api-key
-   ./mail setup-resend
+   ./mail tf-plan
+   ./mail tf-apply
    ```
 
-   Then configure the outbound Resend relay in Stalwart Admin
-   (`https://mail.<your-tailnet>.ts.net:8443/admin` -> **Settings -> MTA -> Outbound**)
-   pointing to `smtp.resend.com:465` (implicit TLS, Basic auth user `resend`,
-   password = your Resend API key).
+   `./mail tf-apply` registers `klever.lol` in Resend, applies Cloudflare Email
+   Routing, the `klever-mail-relay` Worker, Access Service Token, path-locked
+   Tunnel (`^/inbound$`), DMARC, and Resend DKIM/SPF/return-path DNS records,
+   deploys the `mail-inbound-tunnel` pod on Guaranine, verifies `klever.lol` in
+   Resend, and wires the Resend SMTP relay (`smtp.resend.com:465`) into Stalwart
+   automatically.
+
+   (If you need to rotate only the Resend API key in Stalwart later, run
+   `./mail configure-resend-relay`. Non-Terraform API fallbacks remain available
+   as `./mail setup-cloudflare` and `./mail setup-resend`.)
 
 5. Verify DNS and live inbound delivery through Cloudflare Tunnel:
 

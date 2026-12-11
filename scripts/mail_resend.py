@@ -100,6 +100,75 @@ def resend_records_to_cloudflare(domain_obj, *, zone=ZONE, include_dmarc=True):
     return specs
 
 
+def format_txt_content(value):
+    """Format a TXT record value as RFC 1035 quoted <=255-byte character strings for Cloudflare v5."""
+    cleaned = str(value or '').strip()
+    if len(cleaned) >= 2 and cleaned[0] == '"' and cleaned[-1] == '"':
+        return cleaned
+    chunks = []
+    cur = []
+    cur_len = 0
+    for ch in cleaned:
+        esc = '\\\\' if ch == '\\' else ('\\"' if ch == '"' else ch)
+        if cur and cur_len + len(esc) > 255:
+            chunks.append(''.join(cur))
+            cur = []
+            cur_len = 0
+        cur.append(esc)
+        cur_len += len(esc)
+    chunks.append(''.join(cur))
+    return ' '.join(f'"{chunk}"' for chunk in chunks)
+
+
+def resend_records_to_terraform(domain_obj, *, zone=ZONE):
+    """Translate Resend DNS records into Terraform outbound_dns_records entries (excluding apex MX & _dmarc)."""
+    specs = resend_records_to_cloudflare(domain_obj, zone=zone, include_dmarc=False)
+    seen = {}
+    records = []
+    for spec in specs:
+        rtype = spec['type']
+        name = spec['name']
+        if name == '_dmarc.' + zone and rtype == 'TXT':
+            continue
+        base_key = f"{rtype.lower()}-{name}"
+        count = seen.get(base_key, 0) + 1
+        seen[base_key] = count
+        key = base_key if count == 1 else f'{base_key}-{count}'
+        content = format_txt_content(spec['content']) if rtype == 'TXT' else spec['content']
+        entry = {'key': key, 'name': name, 'type': rtype, 'content': content}
+        if 'priority' in spec:
+            entry['priority'] = spec['priority']
+        records.append(entry)
+    return records
+
+
+def ensure_resend_domain(resend_api_key, *, zone=ZONE, region='us-east-1'):
+    """Ensure zone exists in Resend and return (ResendClient, domain_dict)."""
+    client = ResendClient(resend_api_key)
+    existing = next((d for d in client.list_domains() if str(d.get('name', '')).lower() == zone), None)
+    if existing:
+        domain = client.get_domain(existing['id'])
+    else:
+        domain = client.create_domain(zone, region=region)
+    return client, domain
+
+
+def verify_resend_domain(client, domain_id, *, current_status='not_started', wait_seconds=30, poll_interval=3.0):
+    """Trigger Resend domain verification and poll until verified or timeout."""
+    domain_status = str(current_status or 'not_started')
+    if domain_status == 'verified':
+        return domain_status
+    client.verify_domain(domain_id)
+    deadline = time.monotonic() + max(0, wait_seconds)
+    while True:
+        current = client.get_domain(domain_id)
+        domain_status = str(current.get('status', 'pending'))
+        if domain_status == 'verified' or time.monotonic() >= deadline:
+            break
+        time.sleep(poll_interval)
+    return domain_status
+
+
 def build_resend_smtp_url(api_key):
     encoded = urllib.parse.quote(api_key.strip(), safe='')
     return f'smtps://resend:{encoded}@{RESEND_SMTP_HOST}:{RESEND_SMTP_PORT}'
@@ -116,17 +185,12 @@ def setup_resend(
     poll_interval=3.0,
 ):
     """Register klever.lol in Resend, sync DNS records in Cloudflare, and trigger verification."""
-    client = ResendClient(resend_api_key)
     dns_changes = []
     domain_id = ''
     domain_status = 'unverified'
 
     if not skip_dns:
-        existing = next((d for d in client.list_domains() if str(d.get('name', '')).lower() == zone), None)
-        if existing:
-            domain = client.get_domain(existing['id'])
-        else:
-            domain = client.create_domain(zone, region=region)
+        client, domain = ensure_resend_domain(resend_api_key, zone=zone, region=region)
         domain_id = domain['id']
         domain_status = str(domain.get('status', 'not_started'))
 
@@ -135,16 +199,15 @@ def setup_resend(
         cf_zone = get_zone(cf_api, zone)
         specs = resend_records_to_cloudflare(domain, zone=zone, include_dmarc=True)
         dns_changes = upsert_dns_records(cf_api, cf_zone['id'], specs, zone_name=zone)
-
-        if domain_status != 'verified':
-            client.verify_domain(domain_id)
-            deadline = time.monotonic() + max(0, wait_seconds)
-            while True:
-                current = client.get_domain(domain_id)
-                domain_status = str(current.get('status', 'pending'))
-                if domain_status == 'verified' or time.monotonic() >= deadline:
-                    break
-                time.sleep(poll_interval)
+        domain_status = verify_resend_domain(
+            client,
+            domain_id,
+            current_status=domain_status,
+            wait_seconds=wait_seconds,
+            poll_interval=poll_interval,
+        )
+    else:
+        ResendClient(resend_api_key)
 
     outbound = {
         'provider': 'resend',

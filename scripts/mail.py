@@ -7,9 +7,11 @@ import base64
 import hashlib
 import hmac
 import json
+import os
 import re
 from pathlib import Path
 import secrets
+import shutil
 import subprocess
 import sys
 import time
@@ -25,9 +27,19 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import manage  # noqa: E402
 from friends_vpn_cloudflare import Cloudflare  # noqa: E402
 from mail_cloudflare import INBOUND_HOST, INBOUND_URL, ZONE, setup_inbound  # noqa: E402
-from mail_resend import setup_resend  # noqa: E402
+from mail_resend import (  # noqa: E402
+    DEFAULT_DMARC_RECORD,
+    RESEND_SMTP_HOST,
+    RESEND_SMTP_PORT,
+    build_resend_smtp_url,
+    ensure_resend_domain,
+    resend_records_to_terraform,
+    setup_resend,
+    verify_resend_domain,
+)
 
 MAIL_STATE = manage.STATE / 'mail'
+TERRAFORM_DIR = ROOT / 'apps/mail/terraform'
 WORKER_PATH = ROOT / 'apps/mail/worker/relay.js'
 TUNNEL_MANIFEST = ROOT / 'apps/mail/inbound-tunnel.yaml'
 LOCAL_PART_RE = re.compile(r'^[a-z0-9](?:[a-z0-9._-]{0,62}[a-z0-9])?$')
@@ -247,9 +259,345 @@ def deploy_mail(cfg):
         manage.apply(objs)
         print(f'mail-inbound-tunnel: {INBOUND_URL} (locked behind Cloudflare Access Service Token)')
     else:
-        print('Inbound tunnel not configured yet; run ./mail setup-cloudflare then ./mail deploy when ready.')
+        print('Inbound tunnel not configured yet; run ./mail tf-apply (or ./mail setup-cloudflare) when ready.')
     print(f'Roundcube webmail: {roundcube_url(cfg)}')
     print(f'Stalwart admin UI: {stalwart_admin_url(cfg)}/admin')
+
+
+def restart_stalwart():
+    manage.kube('-n', 'mail', 'rollout', 'restart', 'deployment/stalwart')
+    manage.kube('-n', 'mail', 'rollout', 'status', 'deployment/stalwart', '--timeout=180s')
+
+
+def _get_singleton(client, obj_type):
+    res = client.jmap([[f'{obj_type}/get', {'ids': ['singleton']}, 'g1']])
+    for name, body, _ in res.get('methodResponses', []):
+        if name == f'{obj_type}/get':
+            items = body.get('list', [])
+            return items[0] if items else None
+        if name == 'error':
+            raise RuntimeError(f'Stalwart JMAP error on {obj_type}/get: {body}')
+    return None
+
+
+def configure_stalwart_internal(client):
+    """Idempotently configure internal listeners, auth, and edge-delegated SPF/DMARC checks."""
+    changed = False
+    listeners = client.list_objects('x:NetworkListener')
+    by_name = {str(item.get('name', '')).lower(): item for item in listeners}
+
+    for name, bind_addr, proto in (
+        ('imap', '[::]:143', 'imap'),
+        ('submission', '[::]:587', 'smtp'),
+    ):
+        existing = by_name.get(name)
+        if not existing:
+            client.set_objects(
+                'x:NetworkListener',
+                create={
+                    f'lst-{name}': {
+                        'name': name,
+                        'bind': {bind_addr: True},
+                        'protocol': proto,
+                        'useTls': False,
+                        'implicitTls': False,
+                    }
+                },
+            )
+            changed = True
+        elif existing.get('useTls') or existing.get('implicitTls'):
+            client.set_objects('x:NetworkListener', update={existing['id']: {'useTls': False, 'implicitTls': False}})
+            changed = True
+
+    for name in ('smtp', 'sieve'):
+        existing = by_name.get(name)
+        if existing and (existing.get('useTls') or existing.get('implicitTls')):
+            client.set_objects('x:NetworkListener', update={existing['id']: {'useTls': False, 'implicitTls': False}})
+            changed = True
+
+    imap_cfg = _get_singleton(client, 'x:Imap') or {}
+    if not imap_cfg.get('allowPlainTextAuth'):
+        client.set_objects('x:Imap', update={'singleton': {'allowPlainTextAuth': True}})
+        changed = True
+
+    auth_cfg = _get_singleton(client, 'x:MtaStageAuth') or {}
+    sasl_match = ((auth_cfg.get('saslMechanisms') or {}).get('match')) or {}
+    has_sub_rule = any(
+        isinstance(rule, dict) and rule.get('if') == 'local_port == 587'
+        for rule in sasl_match.values()
+    )
+    if not has_sub_rule:
+        next_key = _next_map_key(sasl_match)
+        client.set_objects(
+            'x:MtaStageAuth',
+            update={
+                'singleton': {
+                    f'saslMechanisms/match/{next_key}': {
+                        'if': 'local_port == 587',
+                        'then': '[plain, login]',
+                    }
+                }
+            },
+        )
+        changed = True
+
+    # Cloudflare Email Routing validates real sender IPs at the edge; Stalwart sees only the bridge pod IP.
+    sender_auth = _get_singleton(client, 'x:SenderAuth') or {}
+    desired_sender_auth = {
+        'dkimVerify': 'relaxed',
+        'arcVerify': 'relaxed',
+        'spfEhloVerify': 'disable',
+        'spfFromVerify': 'disable',
+        'dmarcVerify': 'disable',
+        'reverseIpVerify': 'disable',
+    }
+    sa_patch = {}
+    for field, target in desired_sender_auth.items():
+        if (sender_auth.get(field) or {}).get('else') != target:
+            sa_patch[f'{field}/else'] = target
+    if sa_patch:
+        client.set_objects('x:SenderAuth', update={'singleton': sa_patch})
+        changed = True
+
+    return changed
+
+
+def configure_resend_relay(client, resend_api_key):
+    """Idempotently wire Resend (smtp.resend.com:465) as Stalwart's external outbound MTA route."""
+    key = str(resend_api_key or '').strip()
+    if not key or any(ch.isspace() for ch in key):
+        raise ValueError('Invalid Resend API key')
+
+    relay_fields = {
+        'description': 'Resend SMTP relay',
+        'host': RESEND_SMTP_HOST,
+        'port': RESEND_SMTP_PORT,
+        'protocol': 'smtp',
+        'implicitTls': True,
+        'allowInvalidCerts': False,
+        'tlsSettings': {'@type': 'Default'},
+        'auth': {
+            '@type': 'Basic',
+            'username': 'resend',
+            'secret': {'@type': 'Value', 'secret': key},
+        },
+    }
+
+    routes = client.list_objects('x:MtaRoute')
+    existing = next((r for r in routes if str(r.get('name', '')).lower() == 'resend'), None)
+    if not existing:
+        client.set_objects(
+            'x:MtaRoute',
+            create={'resend-1': {'@type': 'Relay', 'name': 'resend', **relay_fields}},
+        )
+        route_action = 'created'
+    else:
+        if existing.get('@type') != 'Relay':
+            raise ValueError(f"Existing Stalwart route 'resend' has unexpected type {existing.get('@type')!r}")
+        client.set_objects('x:MtaRoute', update={existing['id']: relay_fields})
+        route_action = 'updated'
+
+    strategy = _get_singleton(client, 'x:MtaOutboundStrategy') or {}
+    current_else = (strategy.get('route') or {}).get('else')
+    strategy_updated = False
+    if current_else != "'resend'":
+        client.set_objects('x:MtaOutboundStrategy', update={'singleton': {'route/else': "'resend'"}})
+        strategy_updated = True
+
+    return {'route_action': route_action, 'strategy_updated': strategy_updated}
+
+
+def cmd_bootstrap(cfg, args):
+    ensure_state_dir()
+    admin_path = MAIL_STATE / 'stalwart-admin.json'
+    if not admin_path.exists():
+        cmd_capture_admin(cfg, argparse.Namespace(username='admin', password=''))
+    client = load_stalwart_client(cfg)
+
+    boot = _get_singleton(client, 'x:Bootstrap')
+    if boot is not None:
+        res = client.set_objects(
+            'x:Bootstrap',
+            update={
+                'singleton': {
+                    'defaultDomain': ZONE,
+                    'defaultHostname': 'mail.' + ZONE,
+                    'dataStore': {'@type': 'RocksDb', 'path': '/var/lib/stalwart/'},
+                    'blobStore': {'@type': 'Default'},
+                    'searchStore': {'@type': 'Default'},
+                    'inMemoryStore': {'@type': 'Default'},
+                    'directory': {'@type': 'Internal'},
+                    'dnsServer': {'@type': 'Manual'},
+                    'requestTlsCertificate': False,
+                    'generateDkimKeys': False,
+                    'publishMx': False,
+                    'tracer': {'@type': 'Stdout', 'enable': True, 'level': 'info', 'ansi': False},
+                }
+            },
+        )
+        updated = (res.get('updated') or {}).get('singleton') or {}
+        new_user = updated.get('username')
+        new_pass = updated.get('secret')
+        if new_user and new_pass:
+            manage.private_file(admin_path, json.dumps({'username': new_user, 'password': new_pass}, indent=2) + '\n')
+            print(f'Bootstrapped Stalwart for {ZONE} and saved permanent admin {new_user} in {admin_path}')
+        if not args.no_restart:
+            restart_stalwart()
+        client = load_stalwart_client(cfg)
+    else:
+        print('Stalwart is already bootstrapped; verifying internal configuration.')
+
+    _ensure_domain(client, ZONE)
+    changed = configure_stalwart_internal(client)
+    if changed and not args.no_restart:
+        restart_stalwart()
+    print('Stalwart internal IMAP/submission listeners, auth, and edge sender-auth settings are ready.')
+
+
+def cmd_configure_resend_relay(cfg, args):
+    key_path = Path(args.key_file) if args.key_file else (MAIL_STATE / 'resend-api-key')
+    resend_key = read_private_text(key_path)
+    client = load_stalwart_client(cfg)
+    result = configure_resend_relay(client, resend_key)
+    if not args.no_restart:
+        restart_stalwart()
+    print(
+        f"Stalwart Resend relay {result['route_action']} "
+        f"(outbound strategy {'updated' if result['strategy_updated'] else 'already set'} to 'resend')."
+    )
+
+
+def build_terraform_vars(sec, outbound_records=()):
+    return {
+        'zone_name': ZONE,
+        'inbound_subdomain': INBOUND_HOST.removesuffix('.' + ZONE),
+        'inbound_webhook_secret': sec['inbound_webhook_secret'],
+        'dmarc_record': DEFAULT_DMARC_RECORD,
+        'outbound_dns_records': list(outbound_records),
+    }
+
+
+def extract_terraform_outputs(raw_outputs):
+    def _val(key):
+        entry = raw_outputs.get(key)
+        if not isinstance(entry, dict) or 'value' not in entry or not entry['value']:
+            raise RuntimeError(f'Missing Terraform output {key!r}')
+        return entry['value']
+
+    state = {
+        'account_id': _val('account_id'),
+        'zone_id': _val('zone_id'),
+        'application_id': _val('application_id'),
+        'policy_id': _val('policy_id'),
+        'issuer': _val('issuer'),
+        'audience': _val('audience'),
+        'tunnel_id': _val('tunnel_id'),
+        'worker_name': _val('worker_name'),
+        'inbound_url': _val('inbound_url'),
+        'service_token_id': _val('service_token_id'),
+        'service_token_client_id': _val('service_token_client_id'),
+        'service_token_client_secret': _val('service_token_client_secret'),
+    }
+    return state, str(_val('tunnel_token')).strip()
+
+
+def _chmod_private_if_exists(path):
+    path = Path(path)
+    if path.exists():
+        path.chmod(0o600)
+
+
+def _run_terraform(tf_args, *, cf_token, capture=False):
+    if not shutil.which('terraform'):
+        raise RuntimeError('terraform is not installed on PATH')
+    env = {**os.environ, 'CLOUDFLARE_API_TOKEN': cf_token, 'TF_IN_AUTOMATION': '1'}
+    cmd = ['terraform', f'-chdir={TERRAFORM_DIR}', *tf_args]
+    res = subprocess.run(cmd, env=env, capture_output=capture, text=True)
+    if res.returncode != 0:
+        detail = (res.stderr or res.stdout or '').strip()[:400] if capture else ''
+        raise RuntimeError(f"terraform {tf_args[0]} failed (exit {res.returncode})" + (f': {detail}' if detail else ''))
+    return res
+
+
+def _prepare_terraform_inputs(args):
+    sec = init_secrets()
+    token_path = Path(args.token_file) if args.token_file else (MAIL_STATE / 'cloudflare-api-token')
+    cf_token = read_private_text(token_path)
+
+    outbound_records = []
+    resend_info = None
+    resend_key_path = Path(args.resend_key_file) if args.resend_key_file else (MAIL_STATE / 'resend-api-key')
+    if not args.skip_resend and (args.resend_key_file or resend_key_path.exists()):
+        resend_key = read_private_text(resend_key_path)
+        resend_client, resend_domain = ensure_resend_domain(resend_key, zone=ZONE, region=args.region)
+        outbound_records = resend_records_to_terraform(resend_domain, zone=ZONE)
+        resend_info = (resend_key, resend_client, resend_domain)
+        print(f'Loaded {len(outbound_records)} Resend DNS records for {ZONE} into Terraform variables.')
+    elif not args.skip_resend:
+        print(f'No {resend_key_path} found; planning Cloudflare inbound + DMARC without Resend outbound DNS records.')
+
+    tfvars = build_terraform_vars(sec, outbound_records)
+    tfvars_path = MAIL_STATE / 'terraform.tfvars.json'
+    state_path = MAIL_STATE / 'terraform.tfstate'
+    manage.private_file(tfvars_path, json.dumps(tfvars, indent=2) + '\n')
+    return cf_token, tfvars_path, state_path, resend_info
+
+
+def cmd_tf_plan(args):
+    cf_token, tfvars_path, state_path, _ = _prepare_terraform_inputs(args)
+    _run_terraform(['init', '-input=false', '-upgrade=false'], cf_token=cf_token)
+    _run_terraform(
+        ['plan', '-input=false', f'-state={state_path}', f'-var-file={tfvars_path}'],
+        cf_token=cf_token,
+    )
+
+
+def cmd_tf_apply(cfg, args):
+    cf_token, tfvars_path, state_path, resend_info = _prepare_terraform_inputs(args)
+    _run_terraform(['init', '-input=false', '-upgrade=false'], cf_token=cf_token)
+    apply_args = ['apply', f'-state={state_path}', f'-var-file={tfvars_path}']
+    if args.auto_approve:
+        apply_args.extend(['-input=false', '-auto-approve'])
+    try:
+        _run_terraform(apply_args, cf_token=cf_token)
+    finally:
+        _chmod_private_if_exists(state_path)
+        _chmod_private_if_exists(str(state_path) + '.backup')
+
+    out_res = _run_terraform(['output', '-json', f'-state={state_path}'], cf_token=cf_token, capture=True)
+    cf_state, tunnel_token = extract_terraform_outputs(json.loads(out_res.stdout))
+    manage.private_file(MAIL_STATE / 'cloudflare.json', json.dumps(cf_state, indent=2) + '\n')
+    manage.private_file(MAIL_STATE / 'cloudflare-tunnel-token', tunnel_token + '\n')
+    print(f"Saved Terraform Cloudflare outputs in {MAIL_STATE / 'cloudflare.json'} and tunnel token.")
+
+    if not args.skip_deploy:
+        deploy_mail(cfg)
+
+    if resend_info is not None:
+        resend_key, resend_client, resend_domain = resend_info
+        status = verify_resend_domain(
+            resend_client,
+            resend_domain['id'],
+            current_status=resend_domain.get('status'),
+            wait_seconds=args.wait,
+        )
+        outbound = {
+            'provider': 'resend',
+            'domain': ZONE,
+            'resend_api_key': resend_key,
+            'smtp_url': build_resend_smtp_url(resend_key),
+            'resend_domain_id': resend_domain['id'],
+            'resend_domain_status': status,
+        }
+        manage.private_file(MAIL_STATE / 'outbound.json', json.dumps(outbound, indent=2) + '\n')
+        print(f'Resend domain {ZONE} verification status: {status}')
+        if not args.skip_relay and (MAIL_STATE / 'stalwart-admin.json').exists():
+            relay_res = configure_resend_relay(load_stalwart_client(cfg), resend_key)
+            restart_stalwart()
+            print(
+                f"Configured Stalwart Resend relay ({relay_res['route_action']}; "
+                f"outbound route set to 'resend')."
+            )
 
 
 def cmd_capture_admin(cfg, args):
@@ -303,10 +651,19 @@ def _account_emails(acc, domain_name=ZONE):
         emails.append(primary)
     elif acc.get('name') and acc.get('domainId'):
         emails.append(f"{str(acc['name']).strip().lower()}@{domain_name}")
-    for alias in acc.get('aliases') or []:
+    aliases = acc.get('aliases') or {}
+    alias_items = aliases.values() if isinstance(aliases, dict) else aliases
+    for alias in alias_items:
         if isinstance(alias, dict) and alias.get('name'):
             emails.append(f"{str(alias['name']).strip().lower()}@{domain_name}")
     return list(dict.fromkeys(emails))
+
+
+def _next_map_key(mapping):
+    if not isinstance(mapping, dict) or not mapping:
+        return '0'
+    nums = [int(k) for k in mapping if str(k).isdigit()]
+    return str((max(nums) + 1) if nums else len(mapping))
 
 
 def cmd_mint(cfg, args):
@@ -328,9 +685,21 @@ def cmd_mint(cfg, args):
         if addr in _account_emails(target, ZONE):
             print(f'Alias {addr} already exists on {target_email}')
             return
-        aliases = list(target.get('aliases') or [])
-        aliases.append({'name': lp, 'domainId': domain_id, 'enable': True, 'description': (args.name or lp).strip()})
-        client.set_objects('x:Account', update={target['id']: {'aliases': aliases}})
+        existing_aliases = target.get('aliases') if isinstance(target.get('aliases'), dict) else {}
+        next_key = _next_map_key(existing_aliases)
+        client.set_objects(
+            'x:Account',
+            update={
+                target['id']: {
+                    f'aliases/{next_key}': {
+                        'name': lp,
+                        'domainId': domain_id,
+                        'enable': True,
+                        'description': (args.name or lp).strip(),
+                    }
+                }
+            },
+        )
         print(f'Added alias {addr} to mailbox {target_email}')
         print(f'Add {addr} under Roundcube Settings -> Identities to send from it.')
         return
@@ -348,8 +717,8 @@ def cmd_mint(cfg, args):
                 'name': lp,
                 'domainId': domain_id,
                 'description': display,
-                'credentials': [{'@type': 'Password', 'secret': password}],
-                'roles': ['user'],
+                'credentials': {'0': {'@type': 'Password', 'secret': password}},
+                'roles': {'@type': 'User'},
             }
         },
     )
@@ -416,7 +785,7 @@ def cmd_setup_resend(args):
     for change in dns_changes:
         print(f"  DNS {change['action']}: {change['type']} {change['name']}")
     print(f"Saved Resend outbound config (domain status: {outbound['resend_domain_status']}).")
-    print('Configure the Resend SMTP relay (smtp.resend.com:465, implicit TLS, user "resend") in Stalwart Admin -> MTA -> Outbound.')
+    print('Next: run ./mail configure-resend-relay to wire smtp.resend.com:465 in Stalwart.')
 
 
 def cmd_dns_status(_args):
@@ -482,6 +851,7 @@ def cmd_status(cfg):
     print(f'Roundcube webmail (Tailscale): {roundcube_url(cfg)}')
     print(f'Stalwart admin / JMAP:         {stalwart_admin_url(cfg)}/admin')
     print(f"Inbound tunnel:                {'configured (' + INBOUND_URL + ')' if (MAIL_STATE / 'cloudflare-tunnel-token').exists() else 'not configured'}")
+    print(f"Terraform state:               {'present' if (MAIL_STATE / 'terraform.tfstate').exists() else 'not applied yet'}")
     if (MAIL_STATE / 'outbound.json').exists():
         ob = read_private_json(MAIL_STATE / 'outbound.json')
         print(f"Outbound relay:                {ob.get('provider')} ({ob.get('resend_domain_status', 'configured')})")
@@ -498,6 +868,25 @@ def main():
     ca = sub.add_parser('capture-admin', help='Capture and verify Stalwart bootstrap admin credentials')
     ca.add_argument('--username', default='admin')
     ca.add_argument('--password', default='')
+    bs = sub.add_parser('bootstrap', help='Bootstrap Stalwart for klever.lol and configure internal IMAP/SMTP/auth')
+    bs.add_argument('--no-restart', action='store_true', help='Skip restarting Stalwart after updating settings')
+    cr = sub.add_parser('configure-resend-relay', help='Configure Resend (smtp.resend.com:465) as Stalwart outbound relay')
+    cr.add_argument('--key-file', help='Path to mode-0600 Resend API key file')
+    cr.add_argument('--no-restart', action='store_true', help='Skip restarting Stalwart after updating relay')
+    tfp = sub.add_parser('tf-plan', help='Plan Cloudflare Email Routing, Tunnel, Access, Worker, and Resend DNS via Terraform')
+    tfp.add_argument('--token-file', help='Path to mode-0600 Cloudflare API token file')
+    tfp.add_argument('--resend-key-file', help='Path to mode-0600 Resend API key file')
+    tfp.add_argument('--region', default='us-east-1', choices=('us-east-1', 'eu-west-1', 'sa-east-1', 'ap-northeast-1'))
+    tfp.add_argument('--skip-resend', action='store_true', help='Skip fetching Resend outbound DNS records')
+    tfa = sub.add_parser('tf-apply', help='Apply Cloudflare + Resend Terraform, deploy tunnel, verify Resend, and wire Stalwart relay')
+    tfa.add_argument('--token-file', help='Path to mode-0600 Cloudflare API token file')
+    tfa.add_argument('--resend-key-file', help='Path to mode-0600 Resend API key file')
+    tfa.add_argument('--region', default='us-east-1', choices=('us-east-1', 'eu-west-1', 'sa-east-1', 'ap-northeast-1'))
+    tfa.add_argument('--wait', type=int, default=30, help='Seconds to poll Resend domain verification')
+    tfa.add_argument('--auto-approve', action='store_true', help='Pass -auto-approve to terraform apply')
+    tfa.add_argument('--skip-resend', action='store_true', help='Skip Resend domain registration, DNS, and relay wiring')
+    tfa.add_argument('--skip-deploy', action='store_true', help='Skip deploying cloudflared tunnel pod after apply')
+    tfa.add_argument('--skip-relay', action='store_true', help='Skip configuring Resend SMTP relay in Stalwart')
     mint_p = sub.add_parser('mint', help='Mint a new @klever.lol mailbox or alias in Stalwart')
     mint_p.add_argument('local_part', nargs='?', default='', help='Local part before @klever.lol')
     mint_p.add_argument('--random', action='store_true', help='Generate a random memorable handle')
@@ -532,6 +921,9 @@ def main():
     if args.command == 'setup-resend':
         cmd_setup_resend(args)
         return
+    if args.command == 'tf-plan':
+        cmd_tf_plan(args)
+        return
     if args.command == 'dns-status':
         cmd_dns_status(args)
         return
@@ -552,6 +944,12 @@ def main():
         cmd_status(cfg)
     elif args.command == 'capture-admin':
         cmd_capture_admin(cfg, args)
+    elif args.command == 'bootstrap':
+        cmd_bootstrap(cfg, args)
+    elif args.command == 'configure-resend-relay':
+        cmd_configure_resend_relay(cfg, args)
+    elif args.command == 'tf-apply':
+        cmd_tf_apply(cfg, args)
     elif args.command == 'mint':
         if not args.random and not args.local_part:
             raise ValueError('Provide a local part (e.g. ./mail mint shopping) or pass --random')

@@ -10,3 +10,9 @@ __pycache__/
 *.sqlite*
 *.tar*
 !apps/calibre-web/empty-library.db
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+*.tfvars.json
+!*.tfvars.example

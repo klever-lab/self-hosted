@@ -358,7 +358,7 @@ class MailOperatorCLITests(unittest.TestCase):
             [],  # x:Domain/get
             [],  # x:Account/get
             [{'id': 'dom-1', 'name': 'klever.lol'}],  # x:Domain/get for alias
-            [{'id': 'acc-1', 'name': 'kian', 'domainId': 'dom-1', 'emailAddress': 'kian@klever.lol', 'aliases': []}],  # x:Account/get for alias
+            [{'id': 'acc-1', 'name': 'kian', 'domainId': 'dom-1', 'emailAddress': 'kian@klever.lol', 'aliases': {}}],  # x:Account/get for alias
         ]
         fake_client.set_objects.side_effect = [
             {'created': {'dom-1': {'id': 'dom-1'}}},
@@ -377,10 +377,186 @@ class MailOperatorCLITests(unittest.TestCase):
         created_acc = fake_client.set_objects.call_args_list[1].kwargs['create']['acc-1']
         self.assertEqual(created_acc['@type'], 'User')
         self.assertEqual(created_acc['domainId'], 'dom-1')
-        self.assertEqual(created_acc['credentials'], [{'@type': 'Password', 'secret': 'pw1'}])
-        updated_aliases = fake_client.set_objects.call_args_list[2].kwargs['update']['acc-1']['aliases']
-        self.assertEqual(updated_aliases[0]['name'], 'github')
-        self.assertEqual(updated_aliases[0]['domainId'], 'dom-1')
+        self.assertEqual(created_acc['credentials'], {'0': {'@type': 'Password', 'secret': 'pw1'}})
+        self.assertEqual(created_acc['roles'], {'@type': 'User'})
+        updated_alias = fake_client.set_objects.call_args_list[2].kwargs['update']['acc-1']['aliases/0']
+        self.assertEqual(updated_alias['name'], 'github')
+        self.assertEqual(updated_alias['domainId'], 'dom-1')
+
+    def test_configure_stalwart_internal_creates_listeners_and_is_idempotent(self):
+        fake = MagicMock()
+        fake.list_objects.return_value = [
+            {'id': 'l-smtp', 'name': 'smtp', 'useTls': True, 'implicitTls': False},
+            {'id': 'l-sieve', 'name': 'sieve', 'useTls': True, 'implicitTls': False},
+        ]
+        fake.jmap.side_effect = [
+            {'methodResponses': [['x:Imap/get', {'list': [{'id': 'singleton', 'allowPlainTextAuth': False}]}, 'g1']]},
+            {'methodResponses': [['x:MtaStageAuth/get', {'list': [{'id': 'singleton', 'saslMechanisms': {'match': {'0': {'if': 'local_port != 25 && is_tls', 'then': '[plain]'}}}}]}, 'g1']]},
+            {'methodResponses': [['x:SenderAuth/get', {'list': [{'id': 'singleton', 'dkimVerify': {'else': 'relaxed'}, 'arcVerify': {'else': 'relaxed'}, 'spfEhloVerify': {'else': 'relaxed'}, 'spfFromVerify': {'else': 'relaxed'}, 'dmarcVerify': {'else': 'relaxed'}, 'reverseIpVerify': {'else': 'relaxed'}}]}, 'g1']]},
+        ]
+
+        changed = mail_cli.configure_stalwart_internal(fake)
+        self.assertTrue(changed)
+        set_types = [c.args[0] for c in fake.set_objects.call_args_list]
+        self.assertIn('x:NetworkListener', set_types)
+        self.assertIn('x:Imap', set_types)
+        self.assertIn('x:MtaStageAuth', set_types)
+        self.assertIn('x:SenderAuth', set_types)
+
+        auth_call = next(c for c in fake.set_objects.call_args_list if c.args[0] == 'x:MtaStageAuth')
+        self.assertEqual(
+            auth_call.kwargs['update']['singleton']['saslMechanisms/match/1'],
+            {'if': 'local_port == 587', 'then': '[plain, login]'},
+        )
+        sa_call = next(c for c in fake.set_objects.call_args_list if c.args[0] == 'x:SenderAuth')
+        self.assertEqual(
+            sa_call.kwargs['update']['singleton'],
+            {
+                'spfEhloVerify/else': 'disable',
+                'spfFromVerify/else': 'disable',
+                'dmarcVerify/else': 'disable',
+                'reverseIpVerify/else': 'disable',
+            },
+        )
+
+        # Already-configured Stalwart performs zero mutations.
+        fake2 = MagicMock()
+        fake2.list_objects.return_value = [
+            {'id': 'l1', 'name': 'imap', 'useTls': False, 'implicitTls': False},
+            {'id': 'l2', 'name': 'submission', 'useTls': False, 'implicitTls': False},
+            {'id': 'l3', 'name': 'smtp', 'useTls': False, 'implicitTls': False},
+            {'id': 'l4', 'name': 'sieve', 'useTls': False, 'implicitTls': False},
+        ]
+        fake2.jmap.side_effect = [
+            {'methodResponses': [['x:Imap/get', {'list': [{'id': 'singleton', 'allowPlainTextAuth': True}]}, 'g1']]},
+            {'methodResponses': [['x:MtaStageAuth/get', {'list': [{'id': 'singleton', 'saslMechanisms': {'match': {'1': {'if': 'local_port == 587', 'then': '[plain, login]'}}}}]}, 'g1']]},
+            {'methodResponses': [['x:SenderAuth/get', {'list': [{'id': 'singleton', 'dkimVerify': {'else': 'relaxed'}, 'arcVerify': {'else': 'relaxed'}, 'spfEhloVerify': {'else': 'disable'}, 'spfFromVerify': {'else': 'disable'}, 'dmarcVerify': {'else': 'disable'}, 'reverseIpVerify': {'else': 'disable'}}]}, 'g1']]},
+        ]
+        self.assertFalse(mail_cli.configure_stalwart_internal(fake2))
+        fake2.set_objects.assert_not_called()
+
+    def test_configure_resend_relay_creates_and_updates_without_mutating_name(self):
+        fake = MagicMock()
+        fake.list_objects.return_value = [
+            {'id': 'r-mx', 'name': 'mx', '@type': 'Mx'},
+            {'id': 'r-local', 'name': 'local', '@type': 'Local'},
+        ]
+        fake.jmap.return_value = {
+            'methodResponses': [['x:MtaOutboundStrategy/get', {'list': [{'id': 'singleton', 'route': {'else': "'mx'"}}]}, 'g1']]
+        }
+        res = mail_cli.configure_resend_relay(fake, 're_example_key_123')
+        self.assertEqual(res, {'route_action': 'created', 'strategy_updated': True})
+        created = fake.set_objects.call_args_list[0].kwargs['create']['resend-1']
+        self.assertEqual(created['@type'], 'Relay')
+        self.assertEqual(created['name'], 'resend')
+        self.assertEqual(created['host'], 'smtp.resend.com')
+        self.assertEqual(created['port'], 465)
+        self.assertTrue(created['implicitTls'])
+        self.assertFalse(created['allowInvalidCerts'])
+        self.assertEqual(
+            created['auth'],
+            {'@type': 'Basic', 'username': 'resend', 'secret': {'@type': 'Value', 'secret': 're_example_key_123'}},
+        )
+        self.assertEqual(
+            fake.set_objects.call_args_list[1].kwargs['update'],
+            {'singleton': {'route/else': "'resend'"}},
+        )
+
+        # Updating an existing relay must not send immutable "name" and skips strategy update when already set.
+        fake2 = MagicMock()
+        fake2.list_objects.return_value = [{'id': 'r-res', 'name': 'resend', '@type': 'Relay'}]
+        fake2.jmap.return_value = {
+            'methodResponses': [['x:MtaOutboundStrategy/get', {'list': [{'id': 'singleton', 'route': {'else': "'resend'"}}]}, 'g1']]
+        }
+        res2 = mail_cli.configure_resend_relay(fake2, 're_rotated_key_456')
+        self.assertEqual(res2, {'route_action': 'updated', 'strategy_updated': False})
+        self.assertEqual(len(fake2.set_objects.call_args_list), 1)
+        patch_body = fake2.set_objects.call_args_list[0].kwargs['update']['r-res']
+        self.assertNotIn('name', patch_body)
+        self.assertEqual(patch_body['auth']['secret']['secret'], 're_rotated_key_456')
+
+        with self.assertRaises(ValueError):
+            mail_cli.configure_resend_relay(fake2, 'bad key with spaces')
+
+
+class MailTerraformTests(unittest.TestCase):
+    def test_terraform_files_enforce_pinned_provider_and_security_guards(self):
+        tf_dir = ROOT / 'apps/mail/terraform'
+        versions = (tf_dir / 'versions.tf').read_text(encoding='utf-8')
+        main_tf = (tf_dir / 'main.tf').read_text(encoding='utf-8')
+        vars_tf = (tf_dir / 'variables.tf').read_text(encoding='utf-8')
+        gitignore = (ROOT / '.gitignore').read_text(encoding='utf-8')
+
+        self.assertIn('version = "= 5.30.0"', versions)
+        self.assertTrue((tf_dir / '.terraform.lock.hcl').is_file())
+        self.assertIn('decision   = "non_identity"', main_tf)
+        self.assertIn('path     = "^/inbound$"', main_tf)
+        self.assertIn('service  = "http://mail-inbound-bridge:8081"', main_tf)
+        self.assertIn('required  = true', main_tf)
+        self.assertIn('service = "http_status:404"', main_tf)
+        self.assertIn('cloudflare_email_routing_catch_all', main_tf)
+        self.assertIn('cloudflare_workers_script.relay.script_name', main_tf)
+        self.assertIn('!(lower(r.name) == lower(var.zone_name) && upper(r.type) == "MX")', vars_tf)
+        self.assertIn('*.tfstate', gitignore)
+        self.assertIn('*.tfvars.json', gitignore)
+
+        if shutil.which('terraform'):
+            fmt = subprocess.run(
+                ['terraform', f'-chdir={tf_dir}', 'fmt', '-check', '-diff'],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(fmt.returncode, 0, fmt.stdout + fmt.stderr)
+
+    def test_resend_records_to_terraform_splits_long_txt_and_excludes_apex_mx_and_dmarc(self):
+        long_dkim = 'p=' + ('A' * 300)
+        domain_obj = {
+            'id': 'dom-1',
+            'name': 'klever.lol',
+            'records': [
+                {'name': 'send', 'type': 'MX', 'value': 'feedback-smtp.us-east-1.amazonses.com', 'priority': 10},
+                {'name': 'send', 'type': 'TXT', 'value': 'v=spf1 include:amazonses.com ~all'},
+                {'name': 'resend._domainkey', 'type': 'TXT', 'value': long_dkim},
+                {'name': '_dmarc', 'type': 'TXT', 'value': 'v=DMARC1; p=none'},
+                {'name': '@', 'type': 'MX', 'value': 'inbound-smtp.us-east-1.amazonaws.com', 'priority': 10},
+            ],
+        }
+        tf_records = mail_resend.resend_records_to_terraform(domain_obj)
+        keys = [r['key'] for r in tf_records]
+        self.assertEqual(keys, ['mx-send.klever.lol', 'txt-send.klever.lol', 'txt-resend._domainkey.klever.lol'])
+        spf = tf_records[1]
+        self.assertEqual(spf['content'], '"v=spf1 include:amazonses.com ~all"')
+        dkim = tf_records[2]
+        self.assertIn('" "', dkim['content'])
+        for part in dkim['content'].split(' '):
+            self.assertTrue(part.startswith('"') and part.endswith('"'))
+            self.assertLessEqual(len(part) - 2, 255)
+        self.assertEqual(''.join(p[1:-1] for p in dkim['content'].split(' ')), long_dkim)
+
+    def test_build_terraform_vars_and_extract_outputs(self):
+        tfvars = mail_cli.build_terraform_vars({'inbound_webhook_secret': 'x' * 64}, [{'key': 'k', 'name': 'send.klever.lol', 'type': 'MX', 'content': 'mx.example', 'priority': 10}])
+        self.assertEqual(tfvars['zone_name'], 'klever.lol')
+        self.assertEqual(tfvars['inbound_subdomain'], 'mail-inbound')
+        self.assertEqual(tfvars['inbound_webhook_secret'], 'x' * 64)
+        self.assertNotIn('cloudflare_api_token', tfvars)
+
+        raw = {
+            k: {'value': f'val-{k}'}
+            for k in (
+                'account_id', 'zone_id', 'application_id', 'policy_id', 'issuer',
+                'audience', 'tunnel_id', 'worker_name', 'inbound_url',
+                'service_token_id', 'service_token_client_id', 'service_token_client_secret',
+                'tunnel_token',
+            )
+        }
+        state, tunnel_token = mail_cli.extract_terraform_outputs(raw)
+        self.assertEqual(tunnel_token, 'val-tunnel_token')
+        self.assertEqual(state['service_token_client_id'], 'val-service_token_client_id')
+        self.assertNotIn('tunnel_token', state)
+
+        del raw['tunnel_token']
+        with self.assertRaises(RuntimeError):
+            mail_cli.extract_terraform_outputs(raw)
 
 
 if __name__ == '__main__':
