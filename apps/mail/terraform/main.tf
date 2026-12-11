@@ -23,7 +23,6 @@ data "cloudflare_zero_trust_organization" "team" {
 
 resource "cloudflare_email_routing_dns" "mail" {
   zone_id = data.cloudflare_zone.mail.id
-  name    = var.zone_name
 }
 
 resource "cloudflare_email_routing_settings" "mail" {

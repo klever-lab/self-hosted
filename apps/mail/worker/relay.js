@@ -64,6 +64,7 @@ export default {
       method: "POST",
       headers,
       body: raw,
+      redirect: "manual",
     });
 
     if (response.ok) {

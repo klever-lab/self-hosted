@@ -796,7 +796,7 @@ def cmd_dns_status(_args):
         ('TXT', 'send.' + ZONE, 'Resend SPF'),
         ('TXT', 'resend._domainkey.' + ZONE, 'Resend DKIM'),
         ('TXT', '_dmarc.' + ZONE, 'DMARC policy'),
-        ('CNAME', INBOUND_HOST, 'Inbound Cloudflare Tunnel'),
+        ('A', INBOUND_HOST, 'Inbound Cloudflare Tunnel (proxied)'),
     ]
     for rtype, name, label in checks:
         res = subprocess.run(['dig', '+short', rtype, name], capture_output=True, text=True)
@@ -839,11 +839,20 @@ def cmd_test_inbound(args):
             'X-Mail-Signature': 'sha256=' + mac.hexdigest(),
         },
     )
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            return None
+
+    opener = urllib.request.build_opener(_NoRedirect)
     try:
-        with urllib.request.urlopen(req, timeout=25) as resp:
+        with opener.open(req, timeout=25) as resp:
             print(f'HTTP {resp.status}: {resp.read().decode("utf-8", "replace")}')
     except urllib.error.HTTPError as err:
-        raise RuntimeError(f'Inbound endpoint returned HTTP {err.code}: {err.read().decode("utf-8", "replace")[:300]}') from None
+        location = err.headers.get('Location') if err.headers else None
+        extra = f' -> {location}' if location else ''
+        raise RuntimeError(
+            f'Inbound endpoint returned HTTP {err.code}{extra}: {err.read().decode("utf-8", "replace")[:300]}'
+        ) from None
 
 
 def cmd_status(cfg):

@@ -115,6 +115,7 @@ class MailManifestSecurityTests(unittest.TestCase):
         self.assertIn('CF-Access-Client-Secret', src)
         self.assertIn('X-Mail-Signature', src)
         self.assertIn('X-Mail-Timestamp', src)
+        self.assertIn('redirect: "manual"', src)
         self.assertIn('message.setReject', src)
         if shutil.which('node'):
             res = subprocess.run(['node', '--check', str(ROOT / 'apps/mail/worker/relay.js')], capture_output=True, text=True)
