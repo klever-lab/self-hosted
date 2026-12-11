@@ -26,7 +26,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'integrations/books'))
 STATE = Path(os.environ.get('SELF_HOSTED_OPERATOR_DIR', Path.home() / '.local/state/self-hosted')).expanduser().resolve()
 GUARANINE = Path(os.environ.get('GUARANINE_OPERATOR_DIR', Path.home() / '.local/state/guaranine-kairos')).expanduser()
-APPS = ('qbittorrent', 'calibre-web', 'sabnzbd', 'tv')
+APPS = ('qbittorrent', 'calibre-web', 'sabnzbd', 'tv', 'mail')
 BOOKS_APPS = ('qbittorrent', 'calibre-web', 'sabnzbd')
 ADMISSION_KINDS = ('ValidatingAdmissionPolicy', 'ValidatingAdmissionPolicyBinding')
 os.environ.setdefault('KUBECTL_REMOTE_COMMAND_WEBSOCKETS', 'false')
@@ -212,7 +212,7 @@ def vpn(cfg):
 
 def gateway(cfg, app):
     upstream = {'qbittorrent': 'http://qbittorrent:8080', 'calibre-web': 'http://127.0.0.1:8080',
-                'sabnzbd': 'http://sabnzbd:8080', 'tv': 'http://tv:8080'}[app]
+                'sabnzbd': 'http://sabnzbd:8080', 'tv': 'http://tv:8080', 'mail': 'http://mail:3000'}[app]
     serve = {'TCP': {'443': {'HTTPS': True}},
              'Web': {'${TS_CERT_DOMAIN}:443': {'Handlers': {'/': {'Proxy': upstream}}}},
              'AllowFunnel': {'${TS_CERT_DOMAIN}:443': False}}
@@ -365,6 +365,14 @@ def deploy(cfg, selected):
             apply([gateway(cfg, app)])
             enroll(app)
             continue
+        if app == 'mail':
+            import mail as mail_cli
+            mail_env = mail_cli.build_mail_secret_env(cfg)
+            fingerprints[app] = hashlib.sha256(json.dumps(mail_env, sort_keys=True).encode()).hexdigest()
+            apply([secret('mail', 'mail-secrets', mail_env)])
+            apply([gateway(cfg, app)])
+            enroll(app)
+            continue
         values = {'username': access[app]['username'], 'password': access[app]['password']}
         if app == 'calibre-web':
             values['import-password'] = access['import-password']
@@ -451,7 +459,12 @@ def backup(cfg):
             private_file(destination / 'usenet.json', (STATE / 'usenet.json').read_text())
         checksums = {}
         for app in apps:
-            names = ['tailscale-state'] if app == 'tv' else ['credentials', 'tailscale-state', 'book-importer', 'books-s3']
+            if app == 'tv':
+                names = ['tailscale-state']
+            elif app == 'mail':
+                names = ['tailscale-state', 'mail-secrets', 'mail-tunnel']
+            else:
+                names = ['credentials', 'tailscale-state', 'book-importer', 'books-s3']
             if app == 'qbittorrent':
                 names += ['wireguard']
             state = kube('-n', app, 'get', 'secret', *names, '--ignore-not-found', '-o', 'json').stdout.decode()
@@ -556,7 +569,7 @@ def main():
         tailnet = json.loads(run(['tailscale', 'status', '--json']).stdout)['CurrentTailnet']
         cfg = {'dns_suffix': tailnet['MagicDNSSuffix'],
                'wireguard_profile': str(Path(args.wireguard_profile).expanduser().resolve()),
-               'hostnames': {'qbittorrent': 'qbittorrent', 'calibre-web': 'books', 'sabnzbd': 'usenet', 'tv': 'tv'}}
+               'hostnames': {'qbittorrent': 'qbittorrent', 'calibre-web': 'books', 'sabnzbd': 'usenet', 'tv': 'tv', 'mail': 'mail'}}
         access = {app: {'username': args.username, 'password': secrets.token_urlsafe(24)} for app in BOOKS_APPS}
         access['sabnzbd'].update({name: secrets.token_hex(16) for name in ('api-key', 'nzb-key')})
         access['import-password'] = secrets.token_urlsafe(32)
@@ -567,6 +580,7 @@ def main():
     cfg = load('config.json')
     cfg['hostnames'].setdefault('sabnzbd', 'usenet')
     cfg['hostnames'].setdefault('tv', 'tv')
+    cfg['hostnames'].setdefault('mail', 'mail')
     selected = (args.app,) if getattr(args, 'app', None) else APPS
     if args.command == 'render':
         print(yaml.safe_dump_all(objects(selected, cfg), sort_keys=False))

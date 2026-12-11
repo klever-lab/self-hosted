@@ -23,6 +23,11 @@ Guaranine owns the Kubernetes platform. This repository owns the applications.
   and 24/7 alarm/timer scheduler (`tv.tail3a78b9.ts.net`), paired with the `tv` shell
   CLI/TUI (`apps/tv/cli.py`), sending Roku ECP commands through `grafana-pi`'s
   socket-activated proxy.
+- **klever.lol Mail (`apps/mail`):** self-hosted [Mailflare](https://github.com/hieunc229/mailflare)
+  email server and webmail for `@klever.lol` behind private Tailscale HTTPS,
+  receiving inbound mail through Cloudflare Email Routing + an HMAC-signed
+  Cloudflare Tunnel relay (`^/api/inbound$` only, zero open SMTP ports) and
+  sending via Resend (or any pluggable TLS SMTP relay). Managed with `./mail`.
 
 Each application has its own namespace, storage, access policies, and deployment.
 Deployments use digest-pinned upstream images on existing workers.
@@ -30,7 +35,9 @@ Deployments use digest-pinned upstream images on existing workers.
 Start with [SETUP.md](SETUP.md). See [media imports](docs/media-imports.md),
 [Usenet operation](docs/usenet.md), [Kobo setup](docs/kobo.md), and
 [operations and recovery](docs/operations.md).
-See [Friends VPN operations](docs/friends-vpn.md) for client access and revocation.
+See [Friends VPN operations](docs/friends-vpn.md) for client access and revocation,
+and [klever.lol Mail operations](docs/mail.md) for mailbox minting, Cloudflare
+inbound relay setup, Resend outbound verification, and Guaranine workload API access.
 The initial [verification record](docs/verification.md) lists completed checks and
 their limits.
 

@@ -1,0 +1,125 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: mail
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/warn: restricted
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: data}
+spec:
+  accessModes: [ReadWriteOnce]
+  resources: {requests: {storage: 5Gi}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: mail}
+spec:
+  selector: {app: mail}
+  ports:
+    - {name: http, port: 3000, targetPort: 3000}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: mail}
+spec:
+  podSelector: {matchLabels: {app: mail}}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector: {matchLabels: {app: edge}}
+        - podSelector: {matchLabels: {app: mail-inbound-tunnel}}
+        - namespaceSelector: {}
+          podSelector: {matchLabels: {'mail.klever.lol/client': 'true'}}
+      ports: [{protocol: TCP, port: 3000}]
+  egress:
+    - to:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: kube-system}}
+          podSelector: {matchLabels: {k8s-app: kube-dns}}
+      ports: [{protocol: UDP, port: 53}, {protocol: TCP, port: 53}]
+    # Public internet HTTPS (Resend API / Cloudflare Email / DoH DNS checks) and TLS SMTP relays.
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 169.254.0.0/16, 127.0.0.0/8]
+      ports:
+        - {protocol: TCP, port: 443}
+        - {protocol: TCP, port: 465}
+        - {protocol: TCP, port: 587}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: edge-upstream}
+spec:
+  podSelector: {matchLabels: {app: edge}}
+  policyTypes: [Egress]
+  egress:
+    - to: [{podSelector: {matchLabels: {app: mail}}}]
+      ports: [{protocol: TCP, port: 3000}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: mail}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app: mail}}
+  template:
+    metadata: {labels: {app: mail}}
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
+        supplementalGroupsPolicy: Strict
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: mailflare
+          image: ghcr.io/hieunc229/mailflare:0.6.0@sha256:5e5195ff08d70f54978f3751a02a14516afcbe986d9779a5eaed5b2fb88c89f8
+          env:
+            - {name: TZ, value: America/New_York}
+            - {name: HOST, value: '0.0.0.0'}
+            - {name: PORT, value: '3000'}
+            - {name: DATA_DIR, value: /data}
+            - {name: SMTP_INBOUND_PORT, value: '0'}
+            - {name: TRUST_PROXY, value: '1'}
+            - {name: INBOUND_REQUIRE_SIGNED_HEADERS, value: '1'}
+            - {name: MAX_HTTP_HEADER_SIZE, value: '65536'}
+            - {name: CF_EMAIL_WORKER_NAME, value: klever-mail-relay}
+          envFrom:
+            - secretRef: {name: mail-secrets}
+          ports: [{name: http, containerPort: 3000}]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          resources:
+            requests: {cpu: 50m, memory: 256Mi}
+            limits: {cpu: '1', memory: 768Mi}
+          startupProbe:
+            httpGet: {path: /api/setup/status, port: 3000}
+            periodSeconds: 3
+            failureThreshold: 40
+          readinessProbe:
+            httpGet: {path: /api/setup/status, port: 3000}
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet: {path: /api/setup/status, port: 3000}
+            periodSeconds: 30
+            timeoutSeconds: 5
+          volumeMounts:
+            - {name: data, mountPath: /data}
+            - {name: next-cache, mountPath: /app/.next-node/cache}
+            - {name: tmp, mountPath: /tmp}
+      volumes:
+        - {name: data, persistentVolumeClaim: {claimName: data}}
+        - {name: next-cache, emptyDir: {sizeLimit: 64Mi}}
+        - {name: tmp, emptyDir: {sizeLimit: 64Mi}}

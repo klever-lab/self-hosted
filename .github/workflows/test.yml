@@ -26,7 +26,7 @@ jobs:
           sudo apt-get install --yes bubblewrap shellcheck gawk iproute2 nftables wireguard-tools util-linux
           python -m pip install -r requirements.txt
       - name: Check shell scripts
-        run: shellcheck althub self-hosted friends-vpn integrations/kobo/*.sh apps/qbittorrent/network.sh
+        run: shellcheck althub self-hosted friends-vpn mail integrations/kobo/*.sh apps/qbittorrent/network.sh
       - name: Run tests
         run: python -m unittest discover -s tests -v
       - name: Exercise VPN setup in disposable network namespaces

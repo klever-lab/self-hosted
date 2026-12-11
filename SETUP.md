@@ -39,7 +39,7 @@ the Guaranine operator directory and is used only for single-use gateway enrollm
    template is accepted before applying controllers. Images and new storage can
    take several minutes on first boot.
 
-The default hostnames are `qbittorrent`, `books`, and `usenet` under your tailnet's `.ts.net`
+The default hostnames are `qbittorrent`, `books`, `usenet`, `tv`, and `mail` under your tailnet's `.ts.net`
 domain. Change them in the protected `config.json` **before initial enrollment**.
 Applications are available only to the existing authorized tailnet operator;
 Funnel is disabled for every gateway. Calibre-Web also requires authentication,
@@ -67,6 +67,8 @@ To deploy an application independently:
 ./self-hosted deploy qbittorrent
 ./self-hosted deploy calibre-web
 ./self-hosted deploy sabnzbd
+./self-hosted deploy tv
+./mail deploy
 ```
 
 Each application can deploy independently against the same Books bucket.
@@ -295,6 +297,21 @@ HTTPS connectivity; netfilter mode `off` alone does not establish backend suppor
 Keep downloaded archives, prepared device files, enrollment keys and identity
 backups under the protected operator directory, outside both checkouts. When
 updating the fork, validate it and update the pinned commit here together.
+
+## klever.lol Mail
+
+Manage the Mailflare deployment, Cloudflare Email Routing relay, and Resend
+outbound DNS records with `./mail`. See [klever.lol Mail operations](docs/mail.md)
+for required Cloudflare token permissions, Mailflare initial `/setup`, and
+in-cluster workload API access.
+
+```bash
+./mail deploy
+./mail setup-cloudflare
+./mail setup-resend
+./mail deploy
+./mail status
+```
 
 ## Tests
 
