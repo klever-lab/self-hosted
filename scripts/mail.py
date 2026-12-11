@@ -830,6 +830,7 @@ def cmd_test_inbound(args):
         method='POST',
         data=raw,
         headers={
+            'User-Agent': 'klever-mail-cli/1.0',
             'Content-Type': 'message/rfc822',
             'CF-Access-Client-Id': cf['service_token_client_id'],
             'CF-Access-Client-Secret': cf['service_token_client_secret'],
