@@ -588,6 +588,10 @@ def parse_youtube_descriptor(raw: str) -> tuple[str, str]:
     raise ValueError(f"Enter a valid YouTube video or playlist URL (got {raw!r})")
 
 
+def _host_matches_suffixes(host: str, suffixes: tuple[str, ...]) -> bool:
+    return any(host == suf or (suf.startswith(".") and host.endswith(suf)) for suf in suffixes)
+
+
 def sanitize_thumbnail_url(url: str) -> str:
     if not url:
         return ""
@@ -595,9 +599,23 @@ def sanitize_thumbnail_url(url: str) -> str:
     host = (parsed.hostname or "").lower()
     if parsed.scheme != "https" or not host:
         return ""
-    if any(host == suf or (suf.startswith(".") and host.endswith(suf)) for suf in ALLOWED_THUMB_SUFFIXES):
+    if _host_matches_suffixes(host, ALLOWED_THUMB_SUFFIXES):
         return url.strip()
     return ""
+
+
+def _is_generic_roku_artwork(url: str) -> bool:
+    if not url:
+        return False
+    path = (urllib.parse.urlsplit(url).path or "").lower()
+    return path.endswith("roku-logo-purple.png") or "/assets/roku-logo" in path
+
+
+def _sanitize_show_thumbnail(provider: str, url: str) -> str:
+    thumb = sanitize_thumbnail_url(url)
+    if thumb and provider in ("roku", "rokuchannel") and _is_generic_roku_artwork(thumb):
+        return ""
+    return thumb
 
 
 def parse_show_target(raw: str) -> dict:
@@ -820,15 +838,166 @@ def _map_show_media_type(raw_type: str) -> str:
         return "movie"
     if val in ("episode", "video.episode", "tvepisode"):
         return "episode"
-    if val in ("live", "livestream", "channel"):
+    if val in ("live", "livefeed", "livestream", "channel"):
         return "live"
     if val in ("series", "tv", "tvseries", "tv show", "show", "season", "video.tv_show"):
         return "series"
     return ""
 
 
+_ROKU_IMAGE_RANK = {
+    ("poster", "16:9"): 0,
+    ("poster", "4:3"): 1,
+    ("poster", "2:1"): 2,
+    ("poster", "3:4"): 3,
+    ("background", "16:9"): 4,
+    ("background", "4:3"): 5,
+}
+
+
+def _fetch_bounded_page(url: str, allowed_suffixes: tuple[str, ...], *, accept: str = "") -> str | None:
+    """Fetch a bounded UTF-8 response from an allowlisted HTTPS endpoint, rejecting /enguard redirects."""
+    headers = {
+        "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+    if accept:
+        headers["Accept"] = accept
+    req = urllib.request.Request(url, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=6) as resp:
+            final_parsed = urllib.parse.urlsplit(resp.geturl())
+            final_host = (final_parsed.hostname or "").lower()
+            if (
+                final_parsed.scheme != "https"
+                or not _host_matches_suffixes(final_host, allowed_suffixes)
+                or "/enguard" in (final_parsed.path or "").lower()
+            ):
+                return None
+            return resp.read(MAX_PAGE_META_BYTES).decode("utf-8", errors="replace")
+    except (OSError, ValueError):
+        return None
+
+
+def _fetch_roku_api_json(endpoint: str, cid: str) -> dict | None:
+    """Fetch a bounded JSON payload from a www.roku.com public API endpoint."""
+    url = f"https://www.roku.com/api/{endpoint}?contentId={urllib.parse.quote(cid, safe='')}"
+    raw = _fetch_bounded_page(url, ("www.roku.com",), accept="application/json")
+    if not raw:
+        return None
+    try:
+        payload = json.loads(raw)
+    except (ValueError, json.JSONDecodeError):
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def _extract_roku_vod_play_id(detail_payload: dict) -> str:
+    """Extract a non-linear VOD Roku Channel (151908) deeplink playId from collections."""
+    collections = detail_payload.get("collections")
+    if not isinstance(collections, list):
+        return ""
+    for col in collections:
+        if not isinstance(col, dict):
+            continue
+        col_meta = col.get("meta") if isinstance(col.get("meta"), dict) else {}
+        if col_meta.get("id") != "providers":
+            continue
+        entries = col.get("view") if isinstance(col.get("view"), list) else col.get("items")
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            e_content = entry.get("content") if isinstance(entry.get("content"), dict) else {}
+            if e_content.get("itemId") != "deeplink":
+                continue
+            e_meta = e_content.get("meta") if isinstance(e_content.get("meta"), dict) else {}
+            e_channel_id = str(e_meta.get("id") or "").strip()
+            if e_channel_id and e_channel_id != "151908":
+                continue
+            ch = entry.get("channel") if isinstance(entry.get("channel"), dict) else {}
+            ch_content = ch.get("content") if isinstance(ch.get("content"), dict) else {}
+            vos = ch_content.get("viewOptions")
+            if not isinstance(vos, list):
+                vos = ch.get("viewOptions") if isinstance(ch.get("viewOptions"), list) else entry.get("viewOptions")
+            if not isinstance(vos, list):
+                continue
+            for vo in vos:
+                if not isinstance(vo, dict):
+                    continue
+                vo_ch = str(vo.get("channelId") or e_channel_id or "").strip()
+                if vo_ch != "151908":
+                    continue
+                if vo.get("isLinear") or str(vo.get("deeplinkMediaType") or "").strip().lower() == "livefeed":
+                    continue
+                play_id = str(vo.get("playId") or "").strip()
+                if re.fullmatch(r"[A-Za-z0-9._-]{2,128}", play_id) and ".." not in play_id:
+                    return play_id
+    return ""
+
+
+def _pick_roku_thumbnail(cid: str, detail_payload: dict) -> str:
+    """Select the best primary artwork from content-images, falling back to content-detail layout assets."""
+    img_payload = _fetch_roku_api_json("content-images", cid)
+    images = img_payload.get("images") if isinstance(img_payload, dict) else None
+    best_rank: int | None = None
+    best_url = ""
+    if isinstance(images, list):
+        for item in images:
+            if not isinstance(item, dict) or not item.get("isPrimary"):
+                continue
+            cand = _sanitize_show_thumbnail("roku", str(item.get("path") or ""))
+            if not cand:
+                continue
+            key = (str(item.get("type") or "").strip().lower(), str(item.get("aspectRatio") or "").strip())
+            rank = _ROKU_IMAGE_RANK.get(key, 6)
+            if best_rank is None or rank < best_rank:
+                best_rank = rank
+                best_url = cand
+                if rank == 0:
+                    break
+    if best_url:
+        return best_url
+
+    layout = detail_payload.get("layout") if isinstance(detail_payload.get("layout"), dict) else {}
+    assets = layout.get("assets") if isinstance(layout.get("assets"), dict) else {}
+    for tier in ("original", "fhd", "hd"):
+        tier_obj = assets.get(tier)
+        if isinstance(tier_obj, dict):
+            cand = _sanitize_show_thumbnail("roku", str(tier_obj.get("backgroundImage") or ""))
+            if cand:
+                return cand
+    return ""
+
+
+def _resolve_roku_api_meta(cid: str) -> dict | None:
+    """Resolve Roku Channel metadata via www.roku.com public content-detail and content-images JSON APIs."""
+    detail = _fetch_roku_api_json("content-detail", cid)
+    if not detail:
+        return None
+    content = detail.get("content") if isinstance(detail.get("content"), dict) else {}
+    raw_title = ""
+    for candidate in (detail.get("title"), content.get("title")):
+        val = str(candidate or "").strip()
+        if val and val.lower() not in ("roku", "the roku channel"):
+            raw_title = val[:160]
+            break
+    content_meta = content.get("meta") if isinstance(content.get("meta"), dict) else {}
+    media_type = _map_show_media_type(str(content_meta.get("mediaType") or ""))
+    roku_content_id = _extract_roku_vod_play_id(detail)
+    thumb = _pick_roku_thumbnail(cid, detail)
+    meta = {
+        "title": raw_title,
+        "thumbnail": thumb,
+        "media_type": media_type,
+        "roku_content_id": roku_content_id,
+    }
+    return meta if any(meta.values()) else None
+
+
 def resolve_show_page_meta(info: dict, raw_url: str = "") -> dict | None:
-    """Resolve movie/show title, artwork, mediaType, and ASIN from allowlisted provider pages."""
+    """Resolve movie/show title, artwork, mediaType, and deep-link ID from allowlisted provider APIs/pages."""
     provider = info.get("provider", "")
     cid = info.get("content_id", "")
     if provider == "prime":
@@ -854,74 +1023,63 @@ def resolve_show_page_meta(info: dict, raw_url: str = "") -> dict | None:
         if failed_at and (time.monotonic() - failed_at) < 600:
             return None
 
-    def _host_allowed(host: str) -> bool:
-        return any(host == suf or (suf.startswith(".") and host.endswith(suf)) for suf in allowed_suffixes)
-
-    req = urllib.request.Request(
-        fetch_url,
-        headers={
-            "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
-            "Accept-Language": "en-US,en;q=0.9",
-        },
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=6) as resp:
-            final_parsed = urllib.parse.urlsplit(resp.geturl())
-            final_host = (final_parsed.hostname or "").lower()
-            if not _host_allowed(final_host) or "/enguard" in (final_parsed.path or "").lower():
+    meta = _resolve_roku_api_meta(cid) if provider in ("roku", "rokuchannel") else None
+    if not meta:
+        doc = _fetch_bounded_page(fetch_url, allowed_suffixes)
+        if doc is None:
+            with STATE_LOCK:
                 FAILED_META_CACHE[cache_key] = time.monotonic()
-                return None
-            doc = resp.read(MAX_PAGE_META_BYTES).decode("utf-8", errors="replace")
-    except (OSError, ValueError):
-        FAILED_META_CACHE[cache_key] = time.monotonic()
-        return None
+            return None
 
-    raw_title = _extract_html_meta_content(doc, "og:title")
-    if not raw_title:
-        if m_t := re.search(r"<title[^>]*>(.*?)</title>", doc, re.I | re.S):
-            raw_title = html_lib.unescape(re.sub(r"\s+", " ", m_t.group(1))).strip()
-    raw_title = re.sub(r"^(?:Prime Video:\s*|Watch\s+)", "", raw_title, flags=re.I).strip()
-    raw_title = re.sub(r"\s*[|–-]\s*(?:Prime Video|Amazon(?:\.[a-z.]+)?|The Roku Channel)$", "", raw_title, flags=re.I).strip()
-    if raw_title.lower() in ("prime video", "roku", "the roku channel", "amazon"):
-        raw_title = ""
+        raw_title = _extract_html_meta_content(doc, "og:title")
+        if not raw_title:
+            if m_t := re.search(r"<title[^>]*>(.*?)</title>", doc, re.I | re.S):
+                raw_title = html_lib.unescape(re.sub(r"\s+", " ", m_t.group(1))).strip()
+        raw_title = re.sub(r"^(?:Prime Video:\s*|Watch\s+)", "", raw_title, flags=re.I).strip()
+        raw_title = re.sub(r"\s*[|–-]\s*(?:Prime Video|Amazon(?:\.[a-z.]+)?|The Roku Channel)$", "", raw_title, flags=re.I).strip()
+        if raw_title.lower() in ("prime video", "roku", "the roku channel", "amazon"):
+            raw_title = ""
 
-    thumb = sanitize_thumbnail_url(_extract_html_meta_content(doc, "og:image"))
+        thumb = _sanitize_show_thumbnail(provider, _extract_html_meta_content(doc, "og:image"))
 
-    media_type = ""
-    roku_content_id = ""
-    if provider == "prime":
-        for pat in (
-            r"DVWebNode\.subPageType\s*=\s*['\"]([^'\"]+)['\"]",
-            r'"titleType"\s*:\s*"([^"]+)"',
-            r'"entityType"\s*:\s*"([^"]+)"',
-        ):
-            if m_mt := re.search(pat, doc, re.I):
-                media_type = _map_show_media_type(m_mt.group(1))
+        media_type = ""
+        roku_content_id = ""
+        if provider == "prime":
+            for pat in (
+                r"DVWebNode\.subPageType\s*=\s*['\"]([^'\"]+)['\"]",
+                r'"titleType"\s*:\s*"([^"]+)"',
+                r'"entityType"\s*:\s*"([^"]+)"',
+            ):
+                if m_mt := re.search(pat, doc, re.I):
+                    media_type = _map_show_media_type(m_mt.group(1))
+                    if media_type:
+                        break
+            if m_asin := re.search(r"DVWebNode\.pageTypeId\s*=\s*['\"](B0[A-Z0-9]{8})['\"]", doc):
+                roku_content_id = m_asin.group(1)
+            elif m_asin := re.search(rf'"asins"\s*:\s*\[\s*"(B0[A-Z0-9]{{8}})"\s*\]\s*,\s*"compactGTI"\s*:\s*"{re.escape(cid)}"', doc):
+                roku_content_id = m_asin.group(1)
+            elif m_asin := re.search(r"\b(B0[A-Z0-9]{8})\b", doc):
+                roku_content_id = m_asin.group(1)
+        else:
+            for candidate in (
+                _extract_html_meta_content(doc, "og:type"),
+                (m := re.search(r'"@type"\s*:\s*"([^"]+)"', doc)) and m.group(1) or "",
+            ):
+                media_type = _map_show_media_type(candidate)
                 if media_type:
                     break
-        if m_asin := re.search(r"DVWebNode\.pageTypeId\s*=\s*['\"](B0[A-Z0-9]{8})['\"]", doc):
-            roku_content_id = m_asin.group(1)
-        elif m_asin := re.search(rf'"asins"\s*:\s*\[\s*"(B0[A-Z0-9]{{8}})"\s*\]\s*,\s*"compactGTI"\s*:\s*"{re.escape(cid)}"', doc):
-            roku_content_id = m_asin.group(1)
-        elif m_asin := re.search(r"\b(B0[A-Z0-9]{8})\b", doc):
-            roku_content_id = m_asin.group(1)
-    else:
-        for candidate in (
-            _extract_html_meta_content(doc, "og:type"),
-            (m := re.search(r'"@type"\s*:\s*"([^"]+)"', doc)) and m.group(1) or "",
-        ):
-            media_type = _map_show_media_type(candidate)
-            if media_type:
-                break
 
-    meta = {
-        "title": raw_title[:160],
-        "thumbnail": thumb,
-        "media_type": media_type,
-        "roku_content_id": roku_content_id,
-    }
-    if not any(meta.values()):
-        return None
+        meta = {
+            "title": raw_title[:160],
+            "thumbnail": thumb,
+            "media_type": media_type,
+            "roku_content_id": roku_content_id,
+        }
+        if not any(meta.values()):
+            with STATE_LOCK:
+                FAILED_META_CACHE[cache_key] = time.monotonic()
+            return None
+
     with STATE_LOCK:
         cache = load_json(META_CACHE_FILE, {})
         cache[cache_key] = meta
@@ -1127,7 +1285,7 @@ def execute_action(
             media_type = (page_meta or {}).get("media_type") or info["media_type"]
             content_id = (
                 (page_meta or {}).get("roku_content_id")
-                if info["provider"] == "prime"
+                if info["provider"] in ("prime", "roku", "rokuchannel")
                 else ""
             ) or info["content_id"]
             path = (

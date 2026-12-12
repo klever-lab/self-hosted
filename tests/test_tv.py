@@ -11,6 +11,7 @@ import tempfile
 import threading
 import unittest
 from unittest.mock import patch
+import urllib.error
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -350,6 +351,187 @@ class TVServerUnitTests(unittest.TestCase):
             self.assertEqual(rc_page['title'], 'Murder House Flip')
             self.assertEqual(rc_page['thumbnail'], 'https://images.sr.roku.com/thumbs/murder.jpg')
             self.assertEqual(rc_page['media_type'], 'series')
+
+    def test_roku_channel_api_resolution_caching_and_deeplink(self):
+        self.assertEqual(tv_server._map_show_media_type('livefeed'), 'live')
+
+        class FakeResp:
+            def __init__(self, url, payload):
+                self._url = url
+                self._payload = payload
+
+            def geturl(self):
+                return self._url
+
+            def read(self, _n=-1):
+                return self._payload
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        columbo_id = '75a61723f29b5a16b9707b883c99b44b'
+        columbo_url = f'https://app.roku.com/details/{columbo_id}'
+        movie_id = 'b8d69a0b4a4a5e4890d56c43e1b7f210'
+        movie_url = f'https://app.roku.com/details/{movie_id}'
+        legacy_id = 'legacyhtml123'
+        legacy_url = f'https://therokuchannel.roku.com/details/{legacy_id}/classic-show'
+        spa_id = 'spashell999'
+        spa_url = f'https://app.roku.com/details/{spa_id}'
+
+        columbo_detail = json.dumps({
+            'title': 'Columbo',
+            'content': {'title': 'Columbo', 'meta': {'mediaType': 'series'}},
+            'layout': {'assets': {'original': {'backgroundImage': 'https://images.sr.roku.com/fallback-columbo.jpg'}}},
+            'collections': [{
+                'meta': {'id': 'providers'},
+                'view': [
+                    {
+                        'content': {'meta': {'id': '151908'}, 'itemId': 'deeplink'},
+                        'channel': {'content': {'viewOptions': [{
+                            'channelId': '151908',
+                            'playId': '0322f5b9c0d954169122de194a8005ac',
+                            'deeplinkMediaType': 'livefeed',
+                            'isLinear': True,
+                            'mvpdLivefeedId': '0322f5b9c0d954169122de194a8005ac',
+                        }]}},
+                    },
+                    {
+                        'content': {'meta': {'id': '13'}, 'itemId': 'deeplink'},
+                        'channel': {'content': {'viewOptions': [{
+                            'channelId': '13',
+                            'playId': 'amzn1.dv.gti.ignore-me',
+                        }]}},
+                    },
+                ],
+            }],
+        }).encode('utf-8')
+        columbo_images = json.dumps({
+            'images': [
+                {'path': 'https://images.sr.roku.com/columbo-bg-169.jpg', 'type': 'Background', 'aspectRatio': '16:9', 'isPrimary': True},
+                {'path': 'https://images.sr.roku.com/columbo-poster-21.jpg', 'type': 'Poster', 'aspectRatio': '2:1', 'isPrimary': True},
+                {'path': 'https://images.sr.roku.com/columbo-poster-43.jpg', 'type': 'Poster', 'aspectRatio': '4:3', 'isPrimary': True},
+                {'path': 'https://images.sr.roku.com/columbo-nonprimary-169.jpg', 'type': 'Poster', 'aspectRatio': '16:9', 'isPrimary': False},
+            ]
+        }).encode('utf-8')
+
+        movie_detail = json.dumps({
+            'title': 'The Peanuts Movie',
+            'content': {'meta': {'mediaType': 'movie'}},
+            'layout': {'assets': {'fhd': {'backgroundImage': 'https://images.sr.roku.com/peanuts-fhd.jpg'}}},
+            'collections': [{
+                'meta': {'id': 'providers'},
+                'view': [
+                    {
+                        'content': {'meta': {'id': '151908'}, 'itemId': 'deeplink'},
+                        'channel': {'content': {'viewOptions': [
+                            {
+                                'channelId': '151908',
+                                'playId': 'ephemeral-linear-id',
+                                'deeplinkMediaType': 'livefeed',
+                                'isLinear': True,
+                            },
+                            {
+                                'channelId': '151908',
+                                'playId': 'vod-peanuts-movie-42',
+                                'deeplinkMediaType': 'movie',
+                                'isLinear': False,
+                            },
+                        ]}},
+                    },
+                ],
+            }],
+        }).encode('utf-8')
+
+        legacy_html = (
+            '<html><head>'
+            '<meta property="og:title" content="Classic Show | The Roku Channel">'
+            '<meta property="og:image" content="https://images.sr.roku.com/classic.jpg">'
+            '<meta property="og:type" content="video.tv_show">'
+            '</head><body></body></html>'
+        ).encode('utf-8')
+        spa_html = (
+            '<html><head>'
+            '<title>Roku</title>'
+            '<meta property="og:image" content="https://www.roku.com/assets/roku-logo-purple.png">'
+            '</head><body><div id="root"></div></body></html>'
+        ).encode('utf-8')
+
+        calls = []
+
+        def fake_urlopen(req, timeout=6):
+            url = req.full_url
+            calls.append(url)
+            if f'content-detail?contentId={columbo_id}' in url:
+                return FakeResp(url, columbo_detail)
+            if f'content-images?contentId={columbo_id}' in url:
+                return FakeResp(url, columbo_images)
+            if f'content-detail?contentId={movie_id}' in url:
+                return FakeResp(url, movie_detail)
+            if f'content-images?contentId={movie_id}' in url:
+                raise urllib.error.HTTPError(url, 404, 'Not Found', {}, None)
+            if f'content-detail?contentId={legacy_id}' in url:
+                raise urllib.error.HTTPError(url, 404, 'Not Found', {}, None)
+            if url == legacy_url:
+                return FakeResp(legacy_url, legacy_html)
+            if f'content-detail?contentId={spa_id}' in url:
+                raise urllib.error.HTTPError(url, 404, 'Not Found', {}, None)
+            if url == spa_url:
+                return FakeResp(spa_url, spa_html)
+            raise AssertionError(f'Unexpected URL requested: {url}')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp)
+            failed_cache = {}
+            with (
+                patch.object(tv_server, 'DATA_DIR', data),
+                patch.object(tv_server, 'META_CACHE_FILE', data / 'meta_cache.json'),
+                patch.object(tv_server, 'FAILED_META_CACHE', failed_cache),
+                patch.object(tv_server.urllib.request, 'urlopen', side_effect=fake_urlopen),
+                patch.object(tv_server, 'ensure_power_on', return_value=None),
+                patch.object(tv_server, 'ecp_post') as mock_ecp,
+            ):
+                columbo_preview = tv_server.resolve_media_preview('show', columbo_url)
+                self.assertEqual(columbo_preview['title'], 'Columbo')
+                self.assertEqual(columbo_preview['thumbnail'], 'https://images.sr.roku.com/columbo-poster-43.jpg')
+                self.assertEqual(columbo_preview['kind'], 'series')
+
+                # Cached in META_CACHE_FILE; second lookup must not make network calls
+                calls_before_cached = len(calls)
+                columbo_page = tv_server.resolve_show_page_meta(tv_server.parse_show_target(columbo_url), columbo_url)
+                self.assertEqual(len(calls), calls_before_cached)
+                self.assertEqual(columbo_page['roku_content_id'], '')
+                cache_data = json.loads((data / 'meta_cache.json').read_text(encoding='utf-8'))
+                self.assertEqual(cache_data[f'page:roku:{columbo_id}']['title'], 'Columbo')
+                self.assertEqual(cache_data[f'page:roku:{columbo_id}']['roku_content_id'], '')
+
+                # Columbo launch keeps canonical content_id rather than linear livefeed playId
+                tv_server.execute_action('show', columbo_url)
+                mock_ecp.assert_called_with(f'/launch/151908?contentId={columbo_id}&mediaType=series')
+
+                # Movie resolves kind='movie', falls back to layout.assets.fhd.backgroundImage, and uses non-linear VOD playId
+                movie_preview = tv_server.resolve_media_preview('show', movie_url)
+                self.assertEqual(movie_preview['title'], 'The Peanuts Movie')
+                self.assertEqual(movie_preview['kind'], 'movie')
+                self.assertEqual(movie_preview['thumbnail'], 'https://images.sr.roku.com/peanuts-fhd.jpg')
+                tv_server.execute_action('show', movie_url)
+                mock_ecp.assert_called_with('/launch/151908?contentId=vod-peanuts-movie-42&mediaType=movie')
+
+                # Legacy ID: content-detail 404 falls back to HTML scraping without poisoning FAILED_META_CACHE
+                legacy_meta = tv_server.resolve_show_page_meta(tv_server.parse_show_target(legacy_url), legacy_url)
+                self.assertEqual(legacy_meta['title'], 'Classic Show')
+                self.assertEqual(legacy_meta['thumbnail'], 'https://images.sr.roku.com/classic.jpg')
+                self.assertEqual(legacy_meta['media_type'], 'series')
+                self.assertNotIn(f'page:roku:{legacy_id}', failed_cache)
+
+                # SPA shell with generic <title>Roku</title> and roku-logo-purple.png returns None and is never cached
+                spa_meta = tv_server.resolve_show_page_meta(tv_server.parse_show_target(spa_url), spa_url)
+                self.assertIsNone(spa_meta)
+                self.assertIn(f'page:roku:{spa_id}', failed_cache)
+                cache_data = json.loads((data / 'meta_cache.json').read_text(encoding='utf-8'))
+                self.assertNotIn(f'page:roku:{spa_id}', cache_data)
 
     def test_time_duration_and_volume_bounds(self):
         self.assertEqual(tv_server.parse_time_hhmm('07:30'), (7, 30))
