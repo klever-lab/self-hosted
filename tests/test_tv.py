@@ -577,6 +577,268 @@ class TVServerUnitTests(unittest.TestCase):
         self.assertIsNone(re.search(r'\sstyle\s*=', html, re.I))
         self.assertNotIn('<select', html.lower())
 
+    def test_ensure_power_on_returns_wake_state(self):
+        with (
+            patch.object(tv_server, 'get_device_info', return_value={'power-mode': 'PowerOn'}),
+            patch.object(tv_server, 'ecp_post') as mock_post,
+            patch.object(tv_server.time, 'sleep') as mock_sleep,
+        ):
+            self.assertFalse(tv_server.ensure_power_on())
+            mock_post.assert_not_called()
+            mock_sleep.assert_not_called()
+
+        with (
+            patch.object(
+                tv_server,
+                'get_device_info',
+                side_effect=[{'power-mode': 'DisplayOff'}, {'power-mode': 'PowerOn'}],
+            ),
+            patch.object(tv_server, 'ecp_post') as mock_post,
+            patch.object(tv_server.time, 'sleep'),
+        ):
+            self.assertTrue(tv_server.ensure_power_on())
+            mock_post.assert_called_once_with('/keypress/PowerOn')
+
+    def test_execute_action_launches_before_volume_and_waits_after_wake(self):
+        for action, target, expected_launch in (
+            ('spotify', 'spotify:track:2gKewcQZEV1fqoWH81RUDk', '/launch/22297?contentId=spotify%3Atrack%3A2gKewcQZEV1fqoWH81RUDk&mediaType=music'),
+            ('youtube', 'dQw4w9WgXcQ', '/launch/837?contentId=dQw4w9WgXcQ'),
+            ('show', 'https://www.netflix.com/title/80057281', '/launch/12?contentId=80057281&mediaType=series'),
+            ('app', 'hdmi1', '/launch/tvinput.hdmi1'),
+        ):
+            calls = []
+
+            def record_post(path):
+                calls.append(path)
+
+            with (
+                patch.object(tv_server, 'ensure_power_on', return_value=False),
+                patch.object(tv_server, 'get_apps', return_value=[{'id': 'tvinput.hdmi1', 'type': 'tvin', 'name': 'Computer'}]),
+                patch.object(tv_server, 'resolve_show_page_meta', return_value=None),
+                patch.object(tv_server, 'ecp_post', side_effect=record_post),
+                patch.object(tv_server.time, 'sleep'),
+            ):
+                tv_server.execute_action(action, target, volume=5)
+
+            self.assertEqual(calls[0], expected_launch, action)
+            self.assertEqual(calls[1:36], ['/keypress/VolumeDown'] * 35, action)
+            self.assertEqual(calls[36:], ['/keypress/VolumeUp'] * 5, action)
+
+        # Spotify with verify=True: launch -> volume -> media player verification
+        events = []
+
+        def fake_post_verify(path):
+            events.append(('post', path))
+
+        def fake_player():
+            events.append(('verify', 'media-player'))
+            return {'state': 'play'}
+
+        with (
+            patch.object(tv_server, 'ensure_power_on', return_value=None),
+            patch.object(tv_server, 'ecp_post', side_effect=fake_post_verify),
+            patch.object(tv_server, 'get_media_player', side_effect=fake_player),
+            patch.object(tv_server.time, 'sleep'),
+        ):
+            msg, picked = tv_server.execute_action(
+                'spotify', 'spotify:track:2gKewcQZEV1fqoWH81RUDk', volume=4, verify=True,
+            )
+        self.assertIn('Spotify playing', msg)
+        self.assertEqual(picked, 'spotify:track:2gKewcQZEV1fqoWH81RUDk')
+        self.assertEqual(events[0][0], 'post')
+        self.assertTrue(events[0][1].startswith('/launch/22297'))
+        self.assertEqual(events[1:36], [('post', '/keypress/VolumeDown')] * 35)
+        self.assertEqual(events[36:40], [('post', '/keypress/VolumeUp')] * 4)
+        self.assertEqual(events[40], ('verify', 'media-player'))
+
+        # Post-wake settle wait applies only when freshly woken AND volume is set,
+        # subtracting time already spent on target resolution / launch.
+        sleeps_woke = []
+        monotonic_vals = iter([100.0, 101.2])  # woke_at=100.0, post-launch check=101.2 => 1.8s remaining
+        with (
+            patch.object(tv_server, 'ensure_power_on', return_value=True),
+            patch.object(tv_server, 'ecp_post'),
+            patch.object(tv_server.time, 'monotonic', side_effect=lambda: next(monotonic_vals)),
+            patch.object(tv_server.time, 'sleep', side_effect=sleeps_woke.append),
+        ):
+            tv_server.execute_action('youtube', 'dQw4w9WgXcQ', volume=3)
+        self.assertAlmostEqual(sleeps_woke[0], tv_server.POST_WAKE_AUDIO_SETTLE_S - 1.2, places=3)
+
+        sleeps_already_on = []
+        with (
+            patch.object(tv_server, 'ensure_power_on', return_value=False),
+            patch.object(tv_server, 'ecp_post'),
+            patch.object(tv_server.time, 'sleep', side_effect=sleeps_already_on.append),
+        ):
+            tv_server.execute_action('youtube', 'dQw4w9WgXcQ', volume=3)
+        self.assertTrue(all(s < 1.0 for s in sleeps_already_on))
+
+        sleeps_no_vol = []
+        with (
+            patch.object(tv_server, 'ensure_power_on', return_value=True),
+            patch.object(tv_server, 'ecp_post'),
+            patch.object(tv_server.time, 'sleep', side_effect=sleeps_no_vol.append),
+        ):
+            tv_server.execute_action('youtube', 'dQw4w9WgXcQ', volume=None)
+        self.assertEqual(sleeps_no_vol, [])
+
+        sleeps_on_vol = []
+        monotonic_on = iter([200.0, 200.0])
+        with (
+            patch.object(tv_server, 'ensure_power_on', return_value=True),
+            patch.object(tv_server, 'ecp_post'),
+            patch.object(tv_server.time, 'monotonic', side_effect=lambda: next(monotonic_on)),
+            patch.object(tv_server.time, 'sleep', side_effect=sleeps_on_vol.append),
+        ):
+            msg_on, _ = tv_server.execute_action('on', volume=2)
+        self.assertEqual(msg_on, 'TV powered on (volume 2)')
+        self.assertAlmostEqual(sleeps_on_vol[0], tv_server.POST_WAKE_AUDIO_SETTLE_S, places=3)
+
+    def test_set_volume_normalized_retries_transient_ecp_errors(self):
+        with patch.object(tv_server, 'ecp_post') as mock_post:
+            with self.assertRaises(ValueError):
+                tv_server.set_volume_normalized(99)
+            mock_post.assert_not_called()
+
+        attempts = {'down': 0, 'up': 0}
+        succeeded = []
+
+        def flaky_post(path):
+            if path == '/keypress/VolumeDown':
+                attempts['down'] += 1
+                if attempts['down'] == 2:
+                    raise OSError('connection reset')
+                if attempts['down'] == 5:
+                    raise http.client.HTTPException('bad status')
+            elif path == '/keypress/VolumeUp':
+                attempts['up'] += 1
+                if attempts['up'] == 1:
+                    raise RuntimeError('HTTP 503')
+            succeeded.append(path)
+
+        with (
+            patch.object(tv_server, 'ecp_post', side_effect=flaky_post),
+            patch.object(tv_server.time, 'sleep'),
+        ):
+            tv_server.set_volume_normalized(6)
+
+        self.assertEqual(succeeded.count('/keypress/VolumeDown'), 35)
+        self.assertEqual(succeeded.count('/keypress/VolumeUp'), 6)
+
+    def test_execute_action_isolates_persistent_volume_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp)
+            sent_paths = []
+
+            def post_fail_vol(path):
+                sent_paths.append(path)
+                if path.startswith('/keypress/Volume'):
+                    raise OSError('audio subsystem busy')
+
+            with (
+                patch.object(tv_server, 'DATA_DIR', data),
+                patch.object(tv_server, 'EVENTS_FILE', data / 'events.json'),
+                patch.object(tv_server, 'ensure_power_on', return_value=True),
+                patch.object(tv_server, 'ecp_post', side_effect=post_fail_vol),
+                patch.object(tv_server.time, 'sleep'),
+            ):
+                msg, picked = tv_server.execute_action('youtube', 'dQw4w9WgXcQ', volume=14)
+
+            self.assertEqual(sent_paths[0], '/launch/837?contentId=dQw4w9WgXcQ')
+            self.assertIn('Launched YouTube (dQw4w9WgXcQ)', msg)
+            self.assertIn('volume 14 failed', msg)
+            self.assertEqual(picked, 'dQw4w9WgXcQ')
+            events = json.loads((data / 'events.json').read_text(encoding='utf-8'))
+            vol_errors = [e for e in events if e.get('source') == 'remote:volume']
+            self.assertEqual(len(vol_errors), 1)
+            self.assertFalse(vol_errors[0]['ok'])
+            self.assertEqual(vol_errors[0]['category'], 'remote')
+
+    def test_fire_alarm_record_with_volume_persists_state_and_handles_volume_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp)
+            alarms_file = data / 'alarms.json'
+            alarms_file.write_text(
+                json.dumps({
+                    'wake': {
+                        'name': 'Wake',
+                        'slug': 'wake',
+                        'time': '07:30',
+                        'days': 'daily',
+                        'enabled': True,
+                        'volume': 14,
+                        'source_mode': 'sequence',
+                        'sources': [
+                            {'action': 'youtube', 'target': 'dQw4w9WgXcQ', 'shuffle': False},
+                        ],
+                    }
+                }),
+                encoding='utf-8',
+            )
+            calls_ok = []
+            with (
+                patch.object(tv_server, 'DATA_DIR', data),
+                patch.object(tv_server, 'ALARMS_FILE', alarms_file),
+                patch.object(tv_server, 'EVENTS_FILE', data / 'events.json'),
+                patch.object(tv_server, 'ensure_power_on', return_value=True),
+                patch.object(tv_server, 'ecp_post', side_effect=calls_ok.append),
+                patch.object(tv_server.time, 'sleep'),
+            ):
+                msg_ok = tv_server.fire_alarm_record('wake', 'alarm:Wake', verify=True)
+
+            self.assertIn('Launched YouTube (dQw4w9WgXcQ)', msg_ok)
+            self.assertEqual(calls_ok[0], '/launch/837?contentId=dQw4w9WgXcQ')
+            self.assertEqual(calls_ok[1:36], ['/keypress/VolumeDown'] * 35)
+            self.assertEqual(calls_ok[36:], ['/keypress/VolumeUp'] * 14)
+            saved = json.loads(alarms_file.read_text(encoding='utf-8'))['wake']
+            self.assertEqual(saved['last_source_index'], 0)
+            self.assertEqual(saved['last_items'], {'0': 'dQw4w9WgXcQ'})
+
+            # Persistent volume failure still launches app and persists alarm rotation state
+            alarms_file.write_text(
+                json.dumps({
+                    'wake': {
+                        'name': 'Wake',
+                        'slug': 'wake',
+                        'time': '07:30',
+                        'days': 'daily',
+                        'enabled': True,
+                        'volume': 10,
+                        'source_mode': 'sequence',
+                        'last_source_index': 0,
+                        'sources': [
+                            {'action': 'youtube', 'target': 'dQw4w9WgXcQ', 'shuffle': False},
+                            {'action': 'spotify', 'target': 'spotify:track:2gKewcQZEV1fqoWH81RUDk', 'shuffle': False},
+                        ],
+                    }
+                }),
+                encoding='utf-8',
+            )
+            calls_fail = []
+
+            def fail_vol(path):
+                calls_fail.append(path)
+                if path.startswith('/keypress/Volume'):
+                    raise OSError('timeout')
+
+            with (
+                patch.object(tv_server, 'DATA_DIR', data),
+                patch.object(tv_server, 'ALARMS_FILE', alarms_file),
+                patch.object(tv_server, 'EVENTS_FILE', data / 'events.json'),
+                patch.object(tv_server, 'ensure_power_on', return_value=True),
+                patch.object(tv_server, 'get_media_player', return_value={'state': 'play'}),
+                patch.object(tv_server, 'ecp_post', side_effect=fail_vol),
+                patch.object(tv_server.time, 'sleep'),
+            ):
+                msg_fail = tv_server.fire_alarm_record('wake', 'alarm:Wake', verify=True)
+
+            self.assertEqual(calls_fail[0], '/launch/22297?contentId=spotify%3Atrack%3A2gKewcQZEV1fqoWH81RUDk&mediaType=music')
+            self.assertIn('Spotify playing', msg_fail)
+            self.assertIn('volume 10 failed', msg_fail)
+            saved_fail = json.loads(alarms_file.read_text(encoding='utf-8'))['wake']
+            self.assertEqual(saved_fail['last_source_index'], 1)
+            self.assertEqual(saved_fail['last_items'], {'1': 'spotify:track:2gKewcQZEV1fqoWH81RUDk'})
+
 
 class TVServerHTTPAndCLITests(unittest.TestCase):
     def setUp(self):

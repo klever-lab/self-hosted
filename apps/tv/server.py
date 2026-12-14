@@ -413,9 +413,19 @@ def get_tv_status() -> dict:
         return {"reachable": False, "error": str(exc)}
 
 
-def ensure_power_on(wait_s: float = 8.0) -> None:
+POST_WAKE_AUDIO_SETTLE_S = 3.0
+VOLUME_DOWN_STEPS = 35
+VOLUME_DOWN_DELAY_S = 0.06
+VOLUME_PAUSE_S = 0.15
+VOLUME_UP_DELAY_S = 0.08
+VOLUME_STEP_ATTEMPTS = 3
+VOLUME_RETRY_BACKOFF_S = 0.2
+
+
+def ensure_power_on(wait_s: float = 8.0) -> bool:
+    """Ensure the TV is powered on; return True if woken from off/standby."""
     if get_device_info().get("power-mode") == "PowerOn":
-        return
+        return False
     ecp_post("/keypress/PowerOn")
     deadline = time.monotonic() + wait_s
     while time.monotonic() < deadline:
@@ -423,9 +433,10 @@ def ensure_power_on(wait_s: float = 8.0) -> None:
         try:
             if get_device_info().get("power-mode") == "PowerOn":
                 time.sleep(0.8)
-                return
+                return True
         except (OSError, RuntimeError, ET.ParseError):
             continue
+    return True
 
 
 def send_key(key: str, count: int = 1, delay: float = 0.08) -> str:
@@ -450,15 +461,32 @@ def send_text(text: str) -> None:
         time.sleep(0.05)
 
 
+def _ecp_post_with_retry(
+    path: str,
+    *,
+    attempts: int = VOLUME_STEP_ATTEMPTS,
+    base_backoff: float = VOLUME_RETRY_BACKOFF_S,
+) -> None:
+    """Send an ECP POST keypress with bounded retries for transient errors."""
+    for attempt in range(attempts):
+        try:
+            ecp_post(path)
+            return
+        except (OSError, http.client.HTTPException, RuntimeError):
+            if attempt + 1 >= attempts:
+                raise
+            time.sleep(base_backoff * (attempt + 1))
+
+
 def set_volume_normalized(level: int) -> None:
     level = parse_volume(level)
-    for _ in range(35):
-        ecp_post("/keypress/VolumeDown")
-        time.sleep(0.04)
-    time.sleep(0.15)
+    for _ in range(VOLUME_DOWN_STEPS):
+        _ecp_post_with_retry("/keypress/VolumeDown")
+        time.sleep(VOLUME_DOWN_DELAY_S)
+    time.sleep(VOLUME_PAUSE_S)
     for _ in range(level):
-        ecp_post("/keypress/VolumeUp")
-        time.sleep(0.06)
+        _ecp_post_with_retry("/keypress/VolumeUp")
+        time.sleep(VOLUME_UP_DELAY_S)
 
 
 def parse_spotify_target(raw: str) -> str:
@@ -1221,6 +1249,38 @@ def resolve_app_id(query: str) -> tuple[str, str]:
     raise ValueError(f"No installed Roku app matching {query!r}")
 
 
+def _wait_for_post_wake_audio(woke_at: float | None) -> None:
+    """Wait for Roku's audio subsystem to settle after a fresh wake-up."""
+    if woke_at is None:
+        return
+    remaining = POST_WAKE_AUDIO_SETTLE_S - (time.monotonic() - woke_at)
+    if remaining > 0:
+        time.sleep(remaining)
+
+
+def _apply_post_launch_volume(action: str, volume: int | None, woke_at: float | None) -> str:
+    """Apply volume after launching an app, isolating persistent ECP failures."""
+    if volume is None:
+        return ""
+    _wait_for_post_wake_audio(woke_at)
+    try:
+        set_volume_normalized(volume)
+        return ""
+    except (OSError, http.client.HTTPException, RuntimeError, ValueError) as exc:
+        record_event(
+            "remote:volume",
+            f"Volume {volume} failed after {action}: {exc}",
+            ok=False,
+            category="remote",
+            details={"action": action, "volume": volume, "error": str(exc)},
+        )
+        return f"volume {volume} failed: {exc}"
+
+
+def _with_volume_note(msg: str, vol_err: str) -> str:
+    return f"{msg}; {vol_err}" if vol_err else msg
+
+
 def execute_action(
     action: str,
     target: str = "",
@@ -1231,19 +1291,22 @@ def execute_action(
 ) -> tuple[str, str]:
     """Execute a TV action and return (message, picked_item_id)."""
     act = action.strip().lower()
+    if act not in ("off", "on", "spotify", "youtube", "show", "app"):
+        raise ValueError(f"Unknown action: {action}")
+    if act != "off" and volume is not None:
+        volume = parse_volume(volume)
     with ECP_LOCK:
         if act == "off":
             ecp_post("/keypress/PowerOff")
             return "Sent PowerOff", ""
+        woke_up = bool(ensure_power_on())
+        woke_at = time.monotonic() if woke_up else None
         if act == "on":
-            ensure_power_on()
             if volume is not None:
+                _wait_for_post_wake_audio(woke_at)
                 set_volume_normalized(volume)
             return "TV powered on" + (f" (volume {volume})" if volume is not None else ""), ""
         if act == "spotify":
-            ensure_power_on()
-            if volume is not None:
-                set_volume_normalized(volume)
             uri = parse_spotify_target(target) if target else ""
             label = uri
             if shuffle and uri.startswith("spotify:playlist:"):
@@ -1255,31 +1318,29 @@ def execute_action(
                     label = f"{uri} (playlist fallback)"
             path = f"/launch/22297?contentId={urllib.parse.quote(uri, safe='')}&mediaType=music" if uri else "/launch/22297"
             ecp_post(path)
+            vol_err = _apply_post_launch_volume("spotify", volume, woke_at)
             if verify and uri:
                 for attempt in range(2):
                     for _ in range(15):
                         time.sleep(1.0)
                         try:
                             if get_media_player().get("state") == "play":
-                                return f"Spotify playing {label}", uri
+                                return _with_volume_note(f"Spotify playing {label}", vol_err), uri
                         except (OSError, RuntimeError, ET.ParseError):
                             continue
                     if attempt == 0:
                         ecp_post(path)
-                return f"Launched Spotify ({label}; playback unconfirmed)", uri
-            return (f"Launched Spotify ({label})" if label else "Launched Spotify"), uri
+                return _with_volume_note(f"Launched Spotify ({label}; playback unconfirmed)", vol_err), uri
+            base = f"Launched Spotify ({label})" if label else "Launched Spotify"
+            return _with_volume_note(base, vol_err), uri
         if act == "youtube":
-            ensure_power_on()
-            if volume is not None:
-                set_volume_normalized(volume)
             vid = parse_youtube_target(target, shuffle=shuffle, last_vid=last_item) if target else ""
             path = f"/launch/837?contentId={urllib.parse.quote(vid, safe='')}" if vid else "/launch/837"
             ecp_post(path)
-            return (f"Launched YouTube ({vid})" if vid else "Launched YouTube"), vid
+            vol_err = _apply_post_launch_volume("youtube", volume, woke_at)
+            base = f"Launched YouTube ({vid})" if vid else "Launched YouTube"
+            return _with_volume_note(base, vol_err), vid
         if act == "show":
-            ensure_power_on()
-            if volume is not None:
-                set_volume_normalized(volume)
             info = parse_show_target(target)
             page_meta = resolve_show_page_meta(info, target)
             media_type = (page_meta or {}).get("media_type") or info["media_type"]
@@ -1294,15 +1355,12 @@ def execute_action(
                 f"&mediaType={urllib.parse.quote(media_type, safe='')}"
             )
             ecp_post(path)
-            return f"Launched {info['provider_name']} ({content_id})", content_id
-        if act == "app":
-            ensure_power_on()
-            if volume is not None:
-                set_volume_normalized(volume)
-            app_id, app_name = resolve_app_id(target)
-            ecp_post(f"/launch/{urllib.parse.quote(app_id, safe='.')}")
-            return f"Launched {app_name} ({app_id})", app_id
-        raise ValueError(f"Unknown action: {action}")
+            vol_err = _apply_post_launch_volume("show", volume, woke_at)
+            return _with_volume_note(f"Launched {info['provider_name']} ({content_id})", vol_err), content_id
+        app_id, app_name = resolve_app_id(target)
+        ecp_post(f"/launch/{urllib.parse.quote(app_id, safe='.')}")
+        vol_err = _apply_post_launch_volume("app", volume, woke_at)
+        return _with_volume_note(f"Launched {app_name} ({app_id})", vol_err), app_id
 
 
 def normalize_source(raw: dict, presets: dict | None = None) -> dict:
