@@ -7,13 +7,16 @@ Sends Roku ECP commands through grafana-pi's socket-activated proxy
 
 from __future__ import annotations
 
+import base64
 import datetime as dt
+import hashlib
 import html as html_lib
 import http.client
 import json
 import os
 import random
 import re
+import secrets
 import signal
 import sys
 import threading
@@ -40,6 +43,31 @@ TIMERS_FILE = DATA_DIR / "timers.json"
 PRESETS_FILE = DATA_DIR / "presets.json"
 EVENTS_FILE = DATA_DIR / "events.json"
 META_CACHE_FILE = DATA_DIR / "meta_cache.json"
+SPOTIFY_FILE = DATA_DIR / "spotify.json"
+
+SPOTIFY_SCOPES = (
+    "user-read-playback-state",
+    "user-modify-playback-state",
+    "playlist-read-private",
+    "playlist-read-collaborative",
+)
+SPOTIFY_AUTH_URL = "https://accounts.spotify.com/authorize"
+SPOTIFY_TOKEN_URL = "https://accounts.spotify.com/api/token"
+SPOTIFY_API_BASE = "https://api.spotify.com/v1"
+SPOTIFY_PKCE_TTL_S = 600
+SPOTIFY_DEVICE_POLL_ATTEMPTS = 8
+SPOTIFY_DEVICE_POLL_INTERVAL_S = 1.5
+SPOTIFY_CMD_RETRY_ATTEMPTS = 3
+SPOTIFY_CMD_RETRY_DELAY_S = 0.8
+SENSITIVE_DETAIL_KEYS = frozenset({
+    "access_token",
+    "refresh_token",
+    "code_verifier",
+    "code_challenge",
+    "code",
+    "client_secret",
+    "authorization",
+})
 
 MAX_BODY_BYTES = 32_768
 MAX_FEED_BYTES = 512_000
@@ -149,11 +177,13 @@ SHOW_PROVIDERS = {
 }
 
 STATE_LOCK = threading.RLock()
+SPOTIFY_LOCK = threading.RLock()
 ECP_LOCK = threading.Lock()
 CACHED_APPS: list[dict] = []
 CACHED_APPS_AT: float = 0.0
 FAILED_META_CACHE: dict[str, float] = {}
 APP_ICON_CACHE: dict[str, tuple[float, str, bytes]] = {}
+SPOTIFY_PKCE_STATES: dict[str, dict] = {}
 _LAST_TV_REACHABLE: bool | None = None
 
 
@@ -213,7 +243,7 @@ def _sanitize_details(details: dict | None) -> dict | None:
     out: dict = {}
     for k, v in list(details.items())[:16]:
         ks = str(k).strip()[:40]
-        if not ks:
+        if not ks or ks.lower() in SENSITIVE_DETAIL_KEYS:
             continue
         if isinstance(v, (bool, int, float)):
             out[ks] = v
@@ -513,32 +543,560 @@ def pick_non_repeating(items: list[str], *, shuffle: bool, last_item: str = "") 
     return random.choice(pool)
 
 
-def fetch_spotify_playlist_track(playlist_id: str, *, last_uri: str = "") -> tuple[str, str]:
-    """Fetch public Spotify playlist embed tracklist (zero OAuth) and pick a random track."""
-    if not re.fullmatch(r"[A-Za-z0-9]{10,40}", playlist_id):
-        raise ValueError(f"Invalid Spotify playlist ID: {playlist_id!r}")
-    url = f"https://open.spotify.com/embed/playlist/{urllib.parse.quote(playlist_id, safe='')}"
+class SpotifyAuthError(RuntimeError):
+    """Raised when Spotify OAuth credentials are missing, expired, or revoked."""
+
+
+class SpotifyDeviceNotFoundError(RuntimeError):
+    """Raised when the Roku TV Spotify Connect device cannot be resolved."""
+
+
+class SpotifyAPIError(RuntimeError):
+    """Raised when the Spotify Web API returns an error response."""
+
+    def __init__(self, status: int, message: str, *, error_code: str = "", reason: str = "") -> None:
+        super().__init__(message)
+        self.status = status
+        self.error_code = error_code
+        self.reason = reason
+
+
+def _validate_spotify_client_id(raw: str) -> str:
+    cid = str(raw or "").strip()
+    if not cid or not re.fullmatch(r"[A-Za-z0-9]{1,128}", cid):
+        raise ValueError("Spotify Client ID must be a non-empty alphanumeric string")
+    return cid
+
+
+def _derive_spotify_redirect_uri(headers=None) -> str:
+    env_uri = os.environ.get("SPOTIFY_REDIRECT_URI", "").strip()
+    if env_uri:
+        return env_uri
+    raw_host = ""
+    xf_proto = ""
+    if headers is not None:
+        raw_host = (headers.get("X-Forwarded-Host") or headers.get("Host") or "").split(",")[0].strip()
+        xf_proto = (headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
+    if not raw_host:
+        raw_host = f"127.0.0.1:{LISTEN_PORT}"
+    hostname = (urllib.parse.urlsplit(f"//{raw_host}").hostname or "").lower()
+    if xf_proto in ("https", "http"):
+        scheme = xf_proto
+    elif hostname.endswith(".ts.net"):
+        scheme = "https"
+    else:
+        scheme = "http"
+    return f"{scheme}://{raw_host}/api/spotify/callback"
+
+
+def _load_spotify_cfg() -> dict:
+    raw = load_json(SPOTIFY_FILE, {})
+    return dict(raw) if isinstance(raw, dict) else {}
+
+
+def _effective_spotify_client_id(cfg: dict) -> str:
+    return str(cfg.get("client_id") or os.environ.get("SPOTIFY_CLIENT_ID") or "").strip()
+
+
+def get_spotify_status(headers=None) -> dict:
+    with SPOTIFY_LOCK:
+        cfg = _load_spotify_cfg()
+    client_id = _effective_spotify_client_id(cfg)
+    has_token = bool(str(cfg.get("refresh_token") or "").strip() or str(cfg.get("access_token") or "").strip())
+    return {
+        "configured": bool(client_id),
+        "connected": bool(client_id and has_token),
+        "client_id": client_id,
+        "redirect_uri": _derive_spotify_redirect_uri(headers),
+        "account_name": str(cfg.get("account_name") or ""),
+        "product": str(cfg.get("product") or ""),
+        "device_id": str(cfg.get("device_id") or ""),
+        "device_name": str(cfg.get("device_name") or ""),
+        "last_error": str(cfg.get("last_error") or ""),
+    }
+
+
+def _safe_spotify_err_text(raw: str, default: str = "Spotify request failed") -> str:
+    cleaned = re.sub(r"[\r\n\t]+", " ", str(raw or "")).strip()
+    return cleaned[:200] if cleaned else default
+
+
+def _parse_spotify_http_error(exc: urllib.error.HTTPError) -> tuple[str, str, str]:
+    """Return (error_code, reason, safe_message) without echoing tokens or secrets."""
+    raw = b""
+    try:
+        raw = exc.read(16_384)
+    except Exception:
+        raw = b""
+    err_code = ""
+    reason = ""
+    msg = ""
+    try:
+        payload = json.loads(raw.decode("utf-8", errors="replace"))
+        if isinstance(payload, dict):
+            err_val = payload.get("error")
+            if isinstance(err_val, dict):
+                reason = str(err_val.get("reason") or "")[:64]
+                msg = str(err_val.get("message") or "")
+            elif isinstance(err_val, str):
+                err_code = err_val[:64]
+                msg = str(payload.get("error_description") or err_val)
+    except (ValueError, UnicodeDecodeError):
+        pass
+    if not msg:
+        msg = exc.reason or f"HTTP {exc.code}"
+    return err_code, reason, _safe_spotify_err_text(msg, f"Spotify HTTP {exc.code}")
+
+
+def _spotify_token_request(form_data: dict[str, str]) -> dict:
+    encoded = urllib.parse.urlencode(form_data).encode("utf-8")
+    req = urllib.request.Request(
+        SPOTIFY_TOKEN_URL,
+        data=encoded,
+        method="POST",
+        headers={
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Accept": "application/json",
+            "User-Agent": "self-hosted-tv/1.0",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            if urllib.parse.urlsplit(resp.geturl()).hostname != "accounts.spotify.com":
+                raise SpotifyAPIError(502, "Unexpected redirect during Spotify token exchange")
+            data = json.loads(resp.read(MAX_FEED_BYTES).decode("utf-8", errors="replace"))
+    except urllib.error.HTTPError as exc:
+        err_code, reason, msg = _parse_spotify_http_error(exc)
+        raise SpotifyAPIError(exc.code, msg, error_code=err_code, reason=reason) from exc
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        raise SpotifyAPIError(502, _safe_spotify_err_text(str(exc), "Spotify token request failed")) from exc
+    if not isinstance(data, dict):
+        raise SpotifyAPIError(502, "Invalid Spotify token response")
+    return data
+
+
+def _spotify_http_json(method: str, path: str, access_token: str, body: dict | None = None) -> tuple[int, dict | None]:
+    url = path if path.startswith("https://") else f"{SPOTIFY_API_BASE}{path}"
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme != "https" or parsed.hostname != "api.spotify.com":
+        raise ValueError("Invalid Spotify API URL")
+    headers = {
+        "Authorization": f"Bearer {access_token}",
+        "Accept": "application/json",
+        "User-Agent": "self-hosted-tv/1.0",
+    }
+    data: bytes | None = None
+    if body is not None:
+        data = json.dumps(body).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    elif method in ("POST", "PUT", "PATCH"):
+        data = b""
+        headers["Content-Length"] = "0"
+    req = urllib.request.Request(url, data=data, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            status = getattr(resp, "status", 200)
+            raw = resp.read(MAX_FEED_BYTES)
+            if not raw or not raw.strip():
+                return status, None
+            return status, json.loads(raw.decode("utf-8", errors="replace"))
+    except urllib.error.HTTPError as exc:
+        err_code, reason, msg = _parse_spotify_http_error(exc)
+        raise SpotifyAPIError(exc.code, msg, error_code=err_code, reason=reason) from exc
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        raise SpotifyAPIError(502, _safe_spotify_err_text(str(exc), "Spotify API request failed")) from exc
+
+
+def _get_valid_spotify_token(*, force_refresh: bool = False) -> tuple[str, dict]:
+    with SPOTIFY_LOCK:
+        cfg = _load_spotify_cfg()
+        client_id = _effective_spotify_client_id(cfg)
+        access_token = str(cfg.get("access_token") or "").strip()
+        refresh_token = str(cfg.get("refresh_token") or "").strip()
+        expires_at = float(cfg.get("expires_at") or 0.0)
+        if not client_id or (not access_token and not refresh_token):
+            raise SpotifyAuthError("Spotify is not connected")
+        if not force_refresh and access_token and time.time() + 60 < expires_at:
+            return access_token, dict(cfg)
+        if not refresh_token:
+            cfg["access_token"] = ""
+            cfg["expires_at"] = 0.0
+            cfg["last_error"] = "Spotify session expired; reconnect Spotify"
+            save_json(SPOTIFY_FILE, cfg)
+            raise SpotifyAuthError(cfg["last_error"])
+        try:
+            tok = _spotify_token_request({
+                "grant_type": "refresh_token",
+                "refresh_token": refresh_token,
+                "client_id": client_id,
+            })
+        except SpotifyAPIError as exc:
+            if exc.error_code == "invalid_grant" or exc.status in (400, 401):
+                cfg["access_token"] = ""
+                cfg["refresh_token"] = ""
+                cfg["expires_at"] = 0.0
+                cfg["last_error"] = "Spotify authorization expired or revoked; reconnect Spotify"
+                save_json(SPOTIFY_FILE, cfg)
+                raise SpotifyAuthError(cfg["last_error"]) from exc
+            raise
+        new_access = str(tok.get("access_token") or "").strip()
+        if not new_access:
+            raise SpotifyAuthError("Spotify refresh did not return an access token")
+        new_refresh = str(tok.get("refresh_token") or refresh_token).strip()
+        expires_in = max(60, int(tok.get("expires_in") or 3600))
+        cfg["client_id"] = client_id
+        cfg["access_token"] = new_access
+        cfg["refresh_token"] = new_refresh
+        cfg["expires_at"] = time.time() + expires_in
+        if tok.get("scope"):
+            cfg["scope"] = str(tok["scope"])
+        cfg["last_error"] = ""
+        save_json(SPOTIFY_FILE, cfg)
+        return new_access, dict(cfg)
+
+
+def _spotify_api_request(method: str, path: str, body: dict | None = None) -> tuple[int, dict | None]:
+    token, _ = _get_valid_spotify_token(force_refresh=False)
+    try:
+        return _spotify_http_json(method, path, token, body=body)
+    except SpotifyAPIError as exc:
+        if exc.status == 401:
+            token, _ = _get_valid_spotify_token(force_refresh=True)
+            return _spotify_http_json(method, path, token, body=body)
+        raise
+
+
+def start_spotify_auth(client_id_raw: str, headers=None) -> tuple[str, str]:
+    with SPOTIFY_LOCK:
+        cfg = _load_spotify_cfg()
+        candidate = str(client_id_raw or "").strip() or _effective_spotify_client_id(cfg)
+        client_id = _validate_spotify_client_id(candidate)
+        redirect_uri = _derive_spotify_redirect_uri(headers)
+        cfg["client_id"] = client_id
+        save_json(SPOTIFY_FILE, cfg)
+
+        now = time.time()
+        for k in [k for k, v in SPOTIFY_PKCE_STATES.items() if float(v.get("expires_at", 0)) <= now]:
+            SPOTIFY_PKCE_STATES.pop(k, None)
+        if len(SPOTIFY_PKCE_STATES) >= 20:
+            oldest = sorted(SPOTIFY_PKCE_STATES.items(), key=lambda kv: float(kv[1].get("expires_at", 0)))
+            for k, _ in oldest[: len(SPOTIFY_PKCE_STATES) - 19]:
+                SPOTIFY_PKCE_STATES.pop(k, None)
+
+        state = secrets.token_urlsafe(32)
+        code_verifier = secrets.token_urlsafe(64)
+        digest = hashlib.sha256(code_verifier.encode("ascii")).digest()
+        code_challenge = base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
+        SPOTIFY_PKCE_STATES[state] = {
+            "code_verifier": code_verifier,
+            "client_id": client_id,
+            "redirect_uri": redirect_uri,
+            "expires_at": now + SPOTIFY_PKCE_TTL_S,
+        }
+
+    params = urllib.parse.urlencode({
+        "client_id": client_id,
+        "response_type": "code",
+        "redirect_uri": redirect_uri,
+        "code_challenge_method": "S256",
+        "code_challenge": code_challenge,
+        "state": state,
+        "scope": " ".join(SPOTIFY_SCOPES),
+    })
+    return f"{SPOTIFY_AUTH_URL}?{params}", redirect_uri
+
+
+def complete_spotify_callback(qs: dict[str, list[str]]) -> tuple[bool, str]:
+    """Validate single-use PKCE state, exchange code for tokens, and fetch profile."""
+    state = (qs.get("state", [""])[0] or "").strip()
+    err = (qs.get("error", [""])[0] or "").strip()
+    code = (qs.get("code", [""])[0] or "").strip()
+
+    now = time.time()
+    with SPOTIFY_LOCK:
+        for k in [k for k, v in SPOTIFY_PKCE_STATES.items() if float(v.get("expires_at", 0)) <= now]:
+            SPOTIFY_PKCE_STATES.pop(k, None)
+        pending = SPOTIFY_PKCE_STATES.pop(state, None) if state else None
+
+    if pending is None:
+        return False, "Spotify authorization state is invalid or expired"
+    if err:
+        return False, _safe_spotify_err_text(f"Spotify authorization failed: {err}")
+    if not code:
+        return False, "Missing Spotify authorization code"
+
+    try:
+        tok = _spotify_token_request({
+            "grant_type": "authorization_code",
+            "code": code,
+            "redirect_uri": pending["redirect_uri"],
+            "client_id": pending["client_id"],
+            "code_verifier": pending["code_verifier"],
+        })
+        access_token = str(tok.get("access_token") or "").strip()
+        refresh_token = str(tok.get("refresh_token") or "").strip()
+        if not access_token:
+            raise ValueError("Spotify did not return an access token")
+        _, me = _spotify_http_json("GET", "/me", access_token)
+        me = me if isinstance(me, dict) else {}
+        account_name = str(me.get("display_name") or me.get("id") or "").strip()[:120]
+        product = str(me.get("product") or "").strip().lower()[:40]
+        expires_in = max(60, int(tok.get("expires_in") or 3600))
+        with SPOTIFY_LOCK:
+            cfg = _load_spotify_cfg()
+            cfg["client_id"] = pending["client_id"]
+            cfg["access_token"] = access_token
+            if refresh_token:
+                cfg["refresh_token"] = refresh_token
+            cfg["expires_at"] = time.time() + expires_in
+            cfg["scope"] = str(tok.get("scope") or " ".join(SPOTIFY_SCOPES))
+            cfg["account_name"] = account_name
+            cfg["product"] = product
+            cfg["last_error"] = ""
+            save_json(SPOTIFY_FILE, cfg)
+        return True, account_name or "Spotify"
+    except Exception as exc:
+        msg = _safe_spotify_err_text(str(exc), "Spotify token exchange failed")
+        with SPOTIFY_LOCK:
+            cfg = _load_spotify_cfg()
+            cfg["last_error"] = msg
+            save_json(SPOTIFY_FILE, cfg)
+        return False, msg
+
+
+def list_spotify_devices() -> list[dict]:
+    _, data = _spotify_api_request("GET", "/me/player/devices")
+    raw_devices = (data or {}).get("devices", []) if isinstance(data, dict) else []
+    devices: list[dict] = []
+    for d in raw_devices:
+        if not isinstance(d, dict) or not d.get("id"):
+            continue
+        devices.append({
+            "id": str(d.get("id") or ""),
+            "name": str(d.get("name") or ""),
+            "type": str(d.get("type") or ""),
+            "is_active": bool(d.get("is_active", False)),
+            "is_restricted": bool(d.get("is_restricted", False)),
+            "volume_percent": d.get("volume_percent"),
+        })
+    return devices
+
+
+def update_spotify_config(body: dict, headers=None) -> dict:
+    with SPOTIFY_LOCK:
+        cfg = _load_spotify_cfg()
+        if "client_id" in body:
+            raw_cid = str(body.get("client_id") or "").strip()
+            cfg["client_id"] = _validate_spotify_client_id(raw_cid) if raw_cid else ""
+        if "device_id" in body or "device_name" in body:
+            dev_id = str(body.get("device_id") or "").strip()[:128]
+            dev_name = str(body.get("device_name") or "").strip()[:128]
+            if "device_id" in body and not dev_id:
+                cfg["device_id"] = ""
+                cfg["device_name"] = ""
+            else:
+                if "device_id" in body:
+                    cfg["device_id"] = dev_id
+                if "device_name" in body:
+                    cfg["device_name"] = dev_name
+        save_json(SPOTIFY_FILE, cfg)
+    return get_spotify_status(headers=headers)
+
+
+def disconnect_spotify(headers=None) -> dict:
+    with SPOTIFY_LOCK:
+        cfg = _load_spotify_cfg()
+        for key in ("access_token", "refresh_token", "expires_at", "scope", "account_name", "product", "last_error"):
+            cfg.pop(key, None)
+        save_json(SPOTIFY_FILE, cfg)
+    return get_spotify_status(headers=headers)
+
+
+def select_spotify_tv_device(
+    devices: list[dict],
+    *,
+    saved_device_id: str = "",
+    saved_device_name: str = "",
+    roku_device_name: str = "",
+) -> dict | None:
+    """Resolve the Roku TV Spotify Connect target device by preference order."""
+    available = [d for d in devices if isinstance(d, dict) and d.get("id") and not d.get("is_restricted")]
+    if not available:
+        available = [d for d in devices if isinstance(d, dict) and d.get("id")]
+    if not available:
+        return None
+    if saved_device_id:
+        for d in available:
+            if d.get("id") == saved_device_id:
+                return d
+    for candidate_name in (saved_device_name, roku_device_name):
+        target = candidate_name.strip().lower()
+        if not target:
+            continue
+        for d in available:
+            if str(d.get("name") or "").strip().lower() == target:
+                return d
+        partial = [
+            d for d in available
+            if target in str(d.get("name") or "").strip().lower()
+            or str(d.get("name") or "").strip().lower() in target
+        ]
+        if len(partial) == 1:
+            return partial[0]
+        tv_partial = [d for d in partial if str(d.get("type") or "").upper() == "TV"]
+        if len(tv_partial) == 1:
+            return tv_partial[0]
+    tv_devices = [d for d in available if str(d.get("type") or "").upper() == "TV"]
+    if len(tv_devices) == 1:
+        return tv_devices[0]
+    return None
+
+
+def fetch_spotify_embed_track_count(kind: str, item_id: str) -> int | None:
+    """Fetch track count from the public Spotify embed page without picking a single track."""
+    if kind not in ("playlist", "album") or not re.fullmatch(r"[A-Za-z0-9]{10,40}", item_id):
+        return None
+    url = f"https://open.spotify.com/embed/{kind}/{urllib.parse.quote(item_id, safe='')}"
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(req, timeout=8) as resp:
-        if urllib.parse.urlsplit(resp.geturl()).hostname != "open.spotify.com":
-            raise ValueError("Unexpected redirect while loading Spotify playlist")
-        html = resp.read(MAX_FEED_BYTES).decode("utf-8", errors="replace")
-    m = re.search(r'<script id="__NEXT_DATA__" type="application/json">(.*?)</script>', html, re.S)
-    if not m:
-        raise ValueError("Spotify playlist tracklist unavailable")
-    data = json.loads(m.group(1))
-    entity = data.get("props", {}).get("pageProps", {}).get("state", {}).get("data", {}).get("entity", {})
-    tracks = [
-        (t.get("uri", ""), t.get("title", ""))
-        for t in entity.get("trackList", [])
-        if isinstance(t, dict) and re.fullmatch(r"spotify:track:[A-Za-z0-9]{10,40}", t.get("uri", ""))
-    ]
-    if not tracks:
-        raise ValueError("No public tracks found in Spotify playlist")
-    uris = [u for u, _ in tracks]
-    chosen_uri = pick_non_repeating(uris, shuffle=True, last_item=last_uri)
-    title = next((title for u, title in tracks if u == chosen_uri), "")
-    return chosen_uri, title
+    try:
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            if urllib.parse.urlsplit(resp.geturl()).hostname != "open.spotify.com":
+                return None
+            html = resp.read(MAX_FEED_BYTES).decode("utf-8", errors="replace")
+        m = re.search(r'<script id="__NEXT_DATA__" type="application/json">(.*?)</script>', html, re.S)
+        if not m:
+            return None
+        data = json.loads(m.group(1))
+        entity = data.get("props", {}).get("pageProps", {}).get("state", {}).get("data", {}).get("entity", {})
+        track_list = entity.get("trackList")
+        if isinstance(track_list, list) and len(track_list) > 0:
+            return len(track_list)
+    except (OSError, ValueError, json.JSONDecodeError):
+        return None
+    return None
+
+
+def _resolve_spotify_track_count(kind: str, item_id: str) -> int | None:
+    if kind == "playlist":
+        try:
+            _, data = _spotify_api_request(
+                "GET",
+                f"/playlists/{urllib.parse.quote(item_id, safe='')}?fields=items.total,tracks.total",
+            )
+            if isinstance(data, dict):
+                for key in ("items", "tracks"):
+                    sub = data.get(key)
+                    if isinstance(sub, dict) and isinstance(sub.get("total"), int) and sub["total"] > 0:
+                        return sub["total"]
+        except SpotifyAPIError as exc:
+            if exc.status not in (403, 404):
+                raise
+        return fetch_spotify_embed_track_count("playlist", item_id)
+    if kind == "album":
+        try:
+            _, data = _spotify_api_request(
+                "GET",
+                f"/albums/{urllib.parse.quote(item_id, safe='')}?fields=tracks.total,total_tracks",
+            )
+            if isinstance(data, dict):
+                sub = data.get("tracks")
+                if isinstance(sub, dict) and isinstance(sub.get("total"), int) and sub["total"] > 0:
+                    return sub["total"]
+                if isinstance(data.get("total_tracks"), int) and data["total_tracks"] > 0:
+                    return data["total_tracks"]
+        except SpotifyAPIError as exc:
+            if exc.status not in (403, 404):
+                raise
+        return fetch_spotify_embed_track_count("album", item_id)
+    return None
+
+
+def _pick_spotify_offset(total: int, last_item: str = "") -> int:
+    if total <= 1:
+        return 0
+    m = re.search(r"#pos:(\d+)$", str(last_item or ""))
+    last_pos = int(m.group(1)) if m else (int(last_item) if str(last_item or "").isdigit() else None)
+    pool = [i for i in range(total) if i != last_pos] or list(range(total))
+    return random.choice(pool)
+
+
+def _spotify_player_command_with_retry(method: str, path: str, body: dict | None = None) -> tuple[int, dict | None]:
+    for attempt in range(SPOTIFY_CMD_RETRY_ATTEMPTS):
+        try:
+            return _spotify_api_request(method, path, body=body)
+        except SpotifyAPIError as exc:
+            if exc.status in (404, 502, 503) and attempt + 1 < SPOTIFY_CMD_RETRY_ATTEMPTS:
+                time.sleep(SPOTIFY_CMD_RETRY_DELAY_S)
+                continue
+            raise
+    raise SpotifyAPIError(502, "Spotify command failed after retries")
+
+
+def _play_spotify_connect_context(
+    uri: str,
+    *,
+    shuffle: bool,
+    last_item: str = "",
+) -> tuple[str, str, str]:
+    """Start full context playback on the Roku TV via Spotify Connect.
+
+    Returns (status_message, picked_item_id, device_id).
+    """
+    with SPOTIFY_LOCK:
+        cfg = _load_spotify_cfg()
+    saved_device_id = str(cfg.get("device_id") or "").strip()
+    saved_device_name = str(cfg.get("device_name") or "").strip()
+    try:
+        roku_name = str(get_tv_status().get("name") or "").strip()
+    except Exception:
+        roku_name = ""
+
+    device: dict | None = None
+    for attempt in range(SPOTIFY_DEVICE_POLL_ATTEMPTS):
+        devices = list_spotify_devices()
+        device = select_spotify_tv_device(
+            devices,
+            saved_device_id=saved_device_id,
+            saved_device_name=saved_device_name,
+            roku_device_name=roku_name,
+        )
+        if device is not None:
+            break
+        if attempt + 1 < SPOTIFY_DEVICE_POLL_ATTEMPTS:
+            time.sleep(SPOTIFY_DEVICE_POLL_INTERVAL_S)
+    if device is None:
+        raise SpotifyDeviceNotFoundError("Roku TV Spotify Connect device not found")
+
+    device_id = str(device["id"])
+    device_name = str(device.get("name") or "Roku TV")
+    _, kind, item_id = uri.split(":", 2)
+
+    offset_pos: int | None = None
+    if shuffle and kind in ("playlist", "album"):
+        total = _resolve_spotify_track_count(kind, item_id)
+        if total and total > 0:
+            offset_pos = _pick_spotify_offset(total, last_item=last_item)
+
+    play_body: dict = {"context_uri": uri}
+    if offset_pos is not None:
+        play_body["offset"] = {"position": offset_pos}
+
+    q_dev = urllib.parse.quote(device_id, safe="")
+    _spotify_player_command_with_retry("PUT", f"/me/player/play?device_id={q_dev}", body=play_body)
+    _spotify_player_command_with_retry(
+        "PUT",
+        f"/me/player/shuffle?state={'true' if shuffle else 'false'}&device_id={q_dev}",
+    )
+    if shuffle and offset_pos is None:
+        _spotify_player_command_with_retry("POST", f"/me/player/next?device_id={q_dev}")
+
+    picked = f"{uri}#pos:{offset_pos}" if (shuffle and offset_pos is not None) else uri
+    if shuffle:
+        pos_note = f" from track {offset_pos + 1}" if offset_pos is not None else ""
+        msg = f"Spotify shuffling {uri}{pos_note} on {device_name}"
+    else:
+        msg = f"Spotify playing {uri} (shuffle off) on {device_name}"
+    return msg, picked, device_id
 
 
 def fetch_youtube_playlist_video(playlist_id: str, *, shuffle: bool = True, last_vid: str = "") -> str:
@@ -1308,16 +1866,100 @@ def execute_action(
             return "TV powered on" + (f" (volume {volume})" if volume is not None else ""), ""
         if act == "spotify":
             uri = parse_spotify_target(target) if target else ""
-            label = uri
-            if shuffle and uri.startswith("spotify:playlist:"):
-                playlist_id = uri.split(":")[2]
-                try:
-                    uri, title = fetch_spotify_playlist_track(playlist_id, last_uri=last_item)
-                    label = f"{title} ({uri})" if title else uri
-                except (OSError, ValueError, json.JSONDecodeError):
-                    label = f"{uri} (playlist fallback)"
-            path = f"/launch/22297?contentId={urllib.parse.quote(uri, safe='')}&mediaType=music" if uri else "/launch/22297"
-            ecp_post(path)
+            is_context = uri.startswith((
+                "spotify:playlist:",
+                "spotify:album:",
+                "spotify:artist:",
+                "spotify:show:",
+            ))
+            fallback_path = (
+                f"/launch/22297?contentId={urllib.parse.quote(uri, safe='')}&mediaType=music"
+                if uri
+                else "/launch/22297"
+            )
+            if is_context:
+                status = get_spotify_status()
+                can_connect = status["connected"] and status["product"] in ("", "premium")
+                if can_connect:
+                    ecp_post("/launch/22297")
+                    vol_err = _apply_post_launch_volume("spotify", volume, woke_at)
+                    try:
+                        msg, picked, _dev_id = _play_spotify_connect_context(
+                            uri,
+                            shuffle=shuffle,
+                            last_item=last_item,
+                        )
+                        if verify:
+                            for attempt in range(2):
+                                for _ in range(15):
+                                    time.sleep(1.0)
+                                    try:
+                                        if get_media_player().get("state") == "play":
+                                            return _with_volume_note(msg, vol_err), picked
+                                    except (OSError, RuntimeError, ET.ParseError):
+                                        continue
+                                if attempt == 0:
+                                    msg, picked, _dev_id = _play_spotify_connect_context(
+                                        uri,
+                                        shuffle=shuffle,
+                                        last_item=last_item,
+                                    )
+                            return _with_volume_note(f"{msg} (playback unconfirmed)", vol_err), picked
+                        return _with_volume_note(msg, vol_err), picked
+                    except (
+                        SpotifyAuthError,
+                        SpotifyAPIError,
+                        SpotifyDeviceNotFoundError,
+                        OSError,
+                        ValueError,
+                        json.JSONDecodeError,
+                    ) as exc:
+                        if isinstance(exc, SpotifyAPIError) and exc.reason == "PREMIUM_REQUIRED":
+                            with SPOTIFY_LOCK:
+                                cfg = _load_spotify_cfg()
+                                cfg["product"] = "free"
+                                cfg["last_error"] = "Spotify Premium is required for Spotify Connect playback"
+                                save_json(SPOTIFY_FILE, cfg)
+                        record_event(
+                            "spotify:connect",
+                            f"Spotify Connect fallback for {uri}: {_safe_spotify_err_text(str(exc))}",
+                            ok=True,
+                            level="warn",
+                            category="media",
+                            details={"uri": uri, "shuffle": shuffle, "reason": _safe_spotify_err_text(str(exc))},
+                        )
+                        ecp_post(fallback_path)
+                        if verify:
+                            for attempt in range(2):
+                                for _ in range(15):
+                                    time.sleep(1.0)
+                                    try:
+                                        if get_media_player().get("state") == "play":
+                                            return _with_volume_note(f"Spotify playing {uri} (Connect fallback)", vol_err), uri
+                                    except (OSError, RuntimeError, ET.ParseError):
+                                        continue
+                                if attempt == 0:
+                                    ecp_post(fallback_path)
+                            return _with_volume_note(
+                                f"Launched Spotify ({uri}; Connect fallback, playback unconfirmed)",
+                                vol_err,
+                            ), uri
+                        return _with_volume_note(f"Launched Spotify ({uri}; Connect fallback)", vol_err), uri
+
+                if not status["connected"]:
+                    reason = status["last_error"] or "Spotify Connect not linked"
+                else:
+                    reason = f"Spotify account product '{status['product']}' is not Premium"
+                record_event(
+                    "spotify:connect",
+                    f"Spotify Connect unavailable ({reason}); launching full URI {uri}",
+                    ok=True,
+                    level="warn",
+                    category="media",
+                    details={"uri": uri, "shuffle": shuffle, "reason": reason},
+                )
+
+            ecp_post(fallback_path)
             vol_err = _apply_post_launch_volume("spotify", volume, woke_at)
             if verify and uri:
                 for attempt in range(2):
@@ -1325,13 +1967,13 @@ def execute_action(
                         time.sleep(1.0)
                         try:
                             if get_media_player().get("state") == "play":
-                                return _with_volume_note(f"Spotify playing {label}", vol_err), uri
+                                return _with_volume_note(f"Spotify playing {uri}", vol_err), uri
                         except (OSError, RuntimeError, ET.ParseError):
                             continue
                     if attempt == 0:
-                        ecp_post(path)
-                return _with_volume_note(f"Launched Spotify ({label}; playback unconfirmed)", vol_err), uri
-            base = f"Launched Spotify ({label})" if label else "Launched Spotify"
+                        ecp_post(fallback_path)
+                return _with_volume_note(f"Launched Spotify ({uri}; playback unconfirmed)", vol_err), uri
+            base = f"Launched Spotify ({uri})" if uri else "Launched Spotify"
             return _with_volume_note(base, vol_err), uri
         if act == "youtube":
             vid = parse_youtube_target(target, shuffle=shuffle, last_vid=last_item) if target else ""
@@ -1836,6 +2478,18 @@ class TVHandler(BaseHTTPRequestHandler):
     def _send_json(self, status: int, payload, *, head_only: bool = False) -> None:
         self._send_bytes(status, "application/json; charset=utf-8", json.dumps(payload).encode("utf-8"), head_only=head_only)
 
+    def _send_redirect(self, location: str, status: int = HTTPStatus.SEE_OTHER) -> None:
+        self.send_response(status)
+        self.send_header("Location", location)
+        self.send_header("Content-Length", "0")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+        self.send_header("Content-Security-Policy", CSP_HEADER)
+        self.end_headers()
+
     def _read_json(self) -> dict:
         check_csrf_headers(self.headers)
         length = int(self.headers.get("Content-Length", "0") or 0)
@@ -1881,9 +2535,58 @@ class TVHandler(BaseHTTPRequestHandler):
                     "alarms": list_alarms(),
                     "timers": list_timers(),
                     "presets": list_presets(),
+                    "spotify": get_spotify_status(headers=self.headers),
                     "events": events,
                     "log_count": len(raw_events),
                 }, head_only=head_only)
+                return
+            if path == "/api/spotify/status":
+                status = get_spotify_status(headers=self.headers)
+                self._send_json(HTTPStatus.OK, {"ok": True, **status}, head_only=head_only)
+                return
+            if path == "/api/spotify/devices":
+                devices = list_spotify_devices()
+                self._send_json(HTTPStatus.OK, {"ok": True, "devices": devices}, head_only=head_only)
+                return
+            if path == "/api/spotify/callback":
+                if head_only:
+                    self._send_redirect("/#media")
+                    return
+                ok_auth, info = complete_spotify_callback(qs)
+                if ok_auth:
+                    record_event(
+                        "spotify:auth",
+                        f"Connected Spotify ({info})",
+                        ok=True,
+                        category="system",
+                        method="GET",
+                        path="/api/spotify/callback",
+                        details={"account_name": info},
+                    )
+                    self._send_redirect("/?spotify=connected#media")
+                else:
+                    record_event(
+                        "spotify:auth",
+                        info,
+                        ok=False,
+                        category="system",
+                        method="GET",
+                        path="/api/spotify/callback",
+                        details={"error": info},
+                    )
+                    self._send_redirect(f"/?spotify_error={urllib.parse.quote(info, safe='')}#media")
+                return
+            if path == "/api/spotify":
+                status = disconnect_spotify(headers=self.headers)
+                record_event(
+                    "spotify:auth",
+                    "Disconnected Spotify",
+                    category="system",
+                    method="DELETE",
+                    path=path,
+                    duration_ms=round((time.monotonic() - t0) * 1000),
+                )
+                self._send_json(HTTPStatus.OK, {"ok": True, "spotify": status, "message": "Disconnected Spotify"})
                 return
             if path == "/api/logs":
                 with STATE_LOCK:
@@ -2239,6 +2942,35 @@ class TVHandler(BaseHTTPRequestHandler):
         )
         return {"ok": True, "preset": preset, "message": f"Saved preset '{name}'"}
 
+    def _post_spotify_auth_start(self, body: dict) -> dict:
+        t0 = time.monotonic()
+        raw_cid = body.get("client_id")
+        if raw_cid is not None and not str(raw_cid).strip():
+            raise ValueError("Spotify Client ID must be a non-empty alphanumeric string")
+        auth_url, redirect_uri = start_spotify_auth(str(raw_cid or ""), headers=self.headers)
+        record_event(
+            "spotify:auth",
+            "Started Spotify authorization",
+            category="system",
+            method="POST",
+            path="/api/spotify/auth/start",
+            duration_ms=round((time.monotonic() - t0) * 1000),
+        )
+        return {"ok": True, "authorize_url": auth_url, "redirect_uri": redirect_uri}
+
+    def _post_spotify_disconnect(self, _body: dict) -> dict:
+        t0 = time.monotonic()
+        status = disconnect_spotify(headers=self.headers)
+        record_event(
+            "spotify:auth",
+            "Disconnected Spotify",
+            category="system",
+            method="POST",
+            path="/api/spotify/disconnect",
+            duration_ms=round((time.monotonic() - t0) * 1000),
+        )
+        return {"ok": True, "spotify": status, "message": "Disconnected Spotify"}
+
     def do_POST(self) -> None:
         t0 = time.monotonic()
         path = urllib.parse.urlsplit(self.path).path.rstrip("/")
@@ -2258,6 +2990,8 @@ class TVHandler(BaseHTTPRequestHandler):
                 "/api/alarms": self._post_alarm,
                 "/api/timers": self._post_timer,
                 "/api/presets": self._post_preset,
+                "/api/spotify/auth/start": self._post_spotify_auth_start,
+                "/api/spotify/disconnect": self._post_spotify_disconnect,
             }
             if path in handlers:
                 self._send_json(HTTPStatus.OK, handlers[path](body))
@@ -2382,6 +3116,24 @@ class TVHandler(BaseHTTPRequestHandler):
         path = urllib.parse.urlsplit(self.path).path.rstrip("/")
         try:
             body = self._read_json()
+            if path == "/api/spotify/config":
+                status = update_spotify_config(body, headers=self.headers)
+                msg = (
+                    f"Spotify device set to {status['device_name'] or status['device_id']}"
+                    if status["device_id"]
+                    else "Updated Spotify configuration"
+                )
+                record_event(
+                    "spotify:config",
+                    msg,
+                    category="system",
+                    method="PATCH",
+                    path=path,
+                    duration_ms=round((time.monotonic() - t0) * 1000),
+                    details={"device_id": status["device_id"], "device_name": status["device_name"]},
+                )
+                self._send_json(HTTPStatus.OK, {"ok": True, "spotify": status, "message": msg})
+                return
             if m_pr := re.fullmatch(r"/api/presets/([^/]+)", path):
                 slug = slugify(urllib.parse.unquote(m_pr.group(1)))
                 self._send_json(HTTPStatus.OK, self._patch_preset(slug, body))
@@ -2484,6 +3236,18 @@ class TVHandler(BaseHTTPRequestHandler):
         path = urllib.parse.urlsplit(self.path).path.rstrip("/")
         try:
             check_csrf_headers(self.headers)
+            if path == "/api/spotify":
+                status = disconnect_spotify(headers=self.headers)
+                record_event(
+                    "spotify:auth",
+                    "Disconnected Spotify",
+                    category="system",
+                    method="DELETE",
+                    path=path,
+                    duration_ms=round((time.monotonic() - t0) * 1000),
+                )
+                self._send_json(HTTPStatus.OK, {"ok": True, "spotify": status, "message": "Disconnected Spotify"})
+                return
             if path == "/api/logs":
                 with STATE_LOCK:
                     save_json(EVENTS_FILE, [])

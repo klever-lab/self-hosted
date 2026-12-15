@@ -417,7 +417,7 @@ class TVApp:
                 target = self.prompt_input(f"{idx_lbl} — Spotify URL or URI", default=default_sp)
                 if target is None:
                     return None
-                sh = self.prompt_choice(f"{idx_lbl} — Shuffle Spotify playlist?", [("yes", "Yes — pick a random track"), ("no", "No — play playlist normally")])
+                sh = self.prompt_choice(f"{idx_lbl} — Shuffle Spotify playlist?", [("yes", "Yes — shuffle playlist"), ("no", "No — play playlist normally")])
                 shuffle = sh == "yes"
             elif action == "youtube":
                 target = self.prompt_input(f"{idx_lbl} — YouTube Video or Playlist URL / ID")
@@ -807,7 +807,12 @@ def build_parser(base_url: str) -> argparse.ArgumentParser:
     for kind in ("spotify", "youtube"):
         p_m = sub.add_parser(kind, help=f"Wake TV and launch {kind.title()}")
         p_m.add_argument("target", nargs="?", default="")
-        p_m.add_argument("--shuffle", action="store_true", help="Pick a random track/video from a playlist")
+        sh_help = (
+            "Shuffle playlist via Spotify Connect"
+            if kind == "spotify"
+            else "Pick a random video from a YouTube playlist"
+        )
+        p_m.add_argument("--shuffle", action="store_true", help=sh_help)
         p_m.add_argument("--volume", type=int, default=None)
         p_m.add_argument("--verify", action="store_true")
 

@@ -245,12 +245,82 @@
                   <button type="submit" id="btn-media-play" class="btn btn-primary">Play</button>
                 </div>
               </div>
+              <div id="pr-spotify-shuffle-note" class="callout callout-caution" hidden>
+                <strong>Spotify not linked:</strong> Link Spotify below to enable automatic playlist shuffling on the TV.
+              </div>
             </form>
           </div>
 
           <div class="panel-block">
             <h2 class="block-heading"><span class="ord">02</span>Saved Presets</h2>
             <div id="presets-list" class="record-list presets-scroll"></div>
+          </div>
+
+          <div class="panel-block panel-block-wide">
+            <h2 class="block-heading"><span class="ord">03</span>Spotify Connect</h2>
+            <div class="remote-surface sp-connect-surface">
+              <div class="row-wrap row-between">
+                <div class="row-wrap">
+                  <span id="sp-status-badge" class="badge badge-nominal">Not connected</span>
+                  <span id="sp-account-meta" class="record-meta" hidden></span>
+                </div>
+                <div class="row-wrap">
+                  <button type="button" id="btn-sp-disconnect" class="btn btn-danger" hidden>Disconnect</button>
+                </div>
+              </div>
+
+              <div id="sp-status-note" class="callout callout-caution" hidden>
+                <strong id="sp-status-note-label"></strong>
+                <span id="sp-status-note-text"></span>
+              </div>
+
+              <ol id="sp-setup-steps" class="sp-steps">
+                <li>Add the Redirect URI below in your Spotify Developer Dashboard app settings.</li>
+                <li>Enter your Spotify Client ID and choose Connect Spotify.</li>
+              </ol>
+
+              <div class="sp-grid">
+                <div class="form-stack">
+                  <div class="form-group">
+                    <span class="form-label">Redirect URI</span>
+                    <div class="row-wrap">
+                      <button type="button" id="copy-sp-redirect" class="meta-tag meta-tag-copy sp-redirect-tag" data-copy="" aria-label="Copy Spotify redirect URI" title="Copy Spotify redirect URI">—</button>
+                    </div>
+                  </div>
+                  <div class="form-group">
+                    <label class="form-label" for="sp-client-id">Client ID</label>
+                    <div class="form-inline">
+                      <div class="form-group">
+                        <input id="sp-client-id" class="input-field mono" type="text" maxlength="128" autocomplete="off" spellcheck="false" placeholder="Spotify app Client ID" />
+                        <span class="input-error" id="sp-client-id-err" role="alert" hidden></span>
+                      </div>
+                      <button type="button" id="btn-sp-connect" class="btn btn-primary">Connect Spotify</button>
+                    </div>
+                  </div>
+                </div>
+
+                <div id="sp-device-section" class="form-stack" hidden>
+                  <div class="form-group">
+                    <label class="form-label" for="sp-device-input">Playback Device</label>
+                    <div class="form-inline">
+                      <div class="dropdown-container" id="sp-device-combobox" data-combobox="sp-device-id" data-initial="">
+                        <div class="dropdown-field">
+                          <input id="sp-device-input" class="custom-dropdown-input" type="text" role="combobox" autocomplete="off" aria-autocomplete="list" aria-haspopup="listbox" aria-expanded="false" aria-controls="sp-device-menu" value="Auto-detect Roku TV" />
+                          <svg class="chevron" aria-hidden="true" focusable="false"><use href="#lucide-chevron-down"></use></svg>
+                        </div>
+                        <ul id="sp-device-menu" class="dropdown-menu" role="listbox" aria-label="Spotify Connect devices">
+                          <li class="dropdown-item selected" role="option" id="sp-dev-opt-auto" data-value="" data-label="Auto-detect Roku TV" aria-selected="true">Auto-detect Roku TV</li>
+                          <li class="dropdown-empty" hidden>No matching devices</li>
+                        </ul>
+                        <input type="hidden" id="sp-device-id" value="" />
+                      </div>
+                      <button type="button" id="btn-sp-devices-refresh" class="btn btn-secondary">Refresh Devices</button>
+                    </div>
+                    <span id="sp-device-hint" class="record-meta" hidden></span>
+                  </div>
+                </div>
+              </div>
+            </div>
           </div>
         </div>
       </section>

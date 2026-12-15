@@ -254,7 +254,8 @@
   [["tv-text", "tv-text-err"],
    ["pr-name", "pr-name-err"], ["pr-target", "pr-target-err"],
    ["al-name", "al-name-err"], ["al-time", "al-time-err"],
-   ["tm-name", "tm-name-err"], ["tm-dur", "tm-dur-err"]
+   ["tm-name", "tm-name-err"], ["tm-dur", "tm-dur-err"],
+   ["sp-client-id", "sp-client-id-err"]
   ].forEach(([i, e]) => {
     $(i)?.addEventListener("input", () => setFieldError(i, e, ""));
   });
@@ -622,6 +623,15 @@
     () => $("pr-name").value
   );
 
+  function isSpotifyPlaylistTarget(raw) {
+    const s = String(raw || "").trim();
+    return (
+      /^spotify:playlist:[A-Za-z0-9]{10,40}$/i.test(s) ||
+      /open\.spotify\.com\/(?:intl-[^/]+\/)?(?:user\/[^/]+\/)?playlist\/[A-Za-z0-9]{10,40}/i.test(s) ||
+      /^[A-Za-z0-9]{22}$/.test(s)
+    );
+  }
+
   function syncMediaComposer() {
     const act = currentMediaAction();
     const badge = $("pr-detected-badge");
@@ -629,6 +639,14 @@
     badge.hidden = !act;
     badge.textContent = labels[act] || "";
     $("pr-shuffle-wrap").hidden = act !== "spotify" && act !== "youtube";
+    const spLinked = Boolean(state && state.spotify && state.spotify.connected);
+    const showSpotifyShuffleNote =
+      act === "spotify" &&
+      isSpotifyPlaylistTarget($("pr-target").value) &&
+      $("pr-shuffle").checked &&
+      !spLinked;
+    const noteEl = $("pr-spotify-shuffle-note");
+    if (noteEl) noteEl.hidden = !showSpotifyShuffleNote;
     if (!editingPresetSlug) {
       if (act === "show" && !autoPinnedShow) {
         $("pr-favorite").checked = true;
@@ -642,6 +660,7 @@
 
   $("pr-target").addEventListener("input", syncMediaComposer);
   $("pr-target").addEventListener("change", syncMediaComposer);
+  $("pr-shuffle").addEventListener("change", syncMediaComposer);
   $("pr-name").addEventListener("input", () => {
     if (currentMediaAction() === "show") triggerPresetPreview(false);
   });
@@ -1062,9 +1081,8 @@
   syncVolSlider();
 
   /* ---- Copyable Metadata Tag (Design Guide Section 5) ---- */
-  $("copy-tv-ip").addEventListener("click", async (e) => {
-    const btn = e.currentTarget;
-    const text = btn.dataset.copy;
+  async function copyTextWithFeedback(btn, text) {
+    if (!text) return;
     try {
       if (navigator.clipboard && window.isSecureContext) {
         await navigator.clipboard.writeText(text);
@@ -1085,6 +1103,15 @@
     } catch {
       showToast("Could not copy to clipboard", "danger");
     }
+  }
+
+  $("copy-tv-ip").addEventListener("click", (e) => {
+    const btn = e.currentTarget;
+    copyTextWithFeedback(btn, btn.dataset.copy);
+  });
+  $("copy-sp-redirect")?.addEventListener("click", (e) => {
+    const btn = e.currentTarget;
+    copyTextWithFeedback(btn, btn.dataset.copy);
   });
 
   /* ---- Tabs + Roving Tabindex + Touch Swipe (Design Guide Section 10) ---- */
@@ -2251,6 +2278,210 @@
     );
   });
 
+  /* ---- Spotify Connect Controls ---- */
+  let spClientIdDirty = false;
+  let spDevicesLoaded = false;
+  let spCachedDevices = [];
+
+  $("sp-client-id")?.addEventListener("input", () => {
+    spClientIdDirty = true;
+  });
+
+  function syncSpotifyDeviceMenu(devices, selectedId, selectedName) {
+    const combo = $("sp-device-combobox");
+    const menu = $("sp-device-menu");
+    if (!combo || !menu) return;
+    menu.replaceChildren();
+
+    const autoLi = document.createElement("li");
+    autoLi.className = "dropdown-item";
+    autoLi.id = "sp-dev-opt-auto";
+    autoLi.setAttribute("role", "option");
+    autoLi.dataset.value = "";
+    autoLi.dataset.label = "Auto-detect Roku TV";
+    autoLi.textContent = "Auto-detect Roku TV";
+    menu.appendChild(autoLi);
+
+    const seen = new Set([""]);
+    for (const d of devices || []) {
+      if (!d || !d.id || seen.has(d.id)) continue;
+      seen.add(d.id);
+      const li = document.createElement("li");
+      li.className = "dropdown-item";
+      li.id = `sp-dev-opt-${String(d.id).replace(/[^A-Za-z0-9_-]/g, "")}`;
+      li.setAttribute("role", "option");
+      li.dataset.value = d.id;
+      li.dataset.label = d.name || d.id;
+      li.dataset.search = `${d.name || ""} ${d.type || ""}`.trim().toLowerCase();
+      const parts = [d.name || d.id];
+      if (d.type) parts.push(d.type);
+      if (d.is_active) parts.push("Active");
+      li.textContent = parts.join(" · ");
+      menu.appendChild(li);
+    }
+
+    if (selectedId && !seen.has(selectedId)) {
+      const savedLi = document.createElement("li");
+      savedLi.className = "dropdown-item";
+      savedLi.id = "sp-dev-opt-saved";
+      savedLi.setAttribute("role", "option");
+      savedLi.dataset.value = selectedId;
+      savedLi.dataset.label = selectedName || selectedId;
+      savedLi.textContent = `${selectedName || selectedId} (saved)`;
+      menu.appendChild(savedLi);
+    }
+
+    const emptyLi = document.createElement("li");
+    emptyLi.className = "dropdown-empty";
+    emptyLi.hidden = true;
+    emptyLi.textContent = "No matching devices";
+    menu.appendChild(emptyLi);
+
+    combo._syncComboOptions(
+      selectedId || "",
+      selectedId ? (selectedName || selectedId) : "Auto-detect Roku TV"
+    );
+  }
+
+  async function refreshSpotifyDevices({ quiet = false } = {}) {
+    const hint = $("sp-device-hint");
+    try {
+      const data = await fetch("/api/spotify/devices", { headers: { Accept: "application/json" } }).then(async (r) => {
+        const j = await r.json();
+        if (!r.ok || j.ok === false) throw new Error(j.error || `HTTP ${r.status}`);
+        return j;
+      });
+      spCachedDevices = Array.isArray(data.devices) ? data.devices : [];
+      spDevicesLoaded = true;
+      const sp = (state && state.spotify) || {};
+      syncSpotifyDeviceMenu(spCachedDevices, sp.device_id || "", sp.device_name || "");
+      if (hint) {
+        if (!spCachedDevices.length) {
+          hint.textContent = "No active Spotify Connect devices found. Open Spotify on the TV and refresh.";
+          hint.hidden = false;
+        } else {
+          hint.textContent = "";
+          hint.hidden = true;
+        }
+      }
+      if (!quiet) showToast(`Found ${spCachedDevices.length} Spotify device${spCachedDevices.length === 1 ? "" : "s"}`, "good");
+    } catch (err) {
+      if (!quiet) showToast(err.message || "Failed loading Spotify devices", "danger");
+    }
+  }
+
+  function renderSpotifyConnect(sp) {
+    if (!sp) return;
+    const badge = $("sp-status-badge");
+    const acctMeta = $("sp-account-meta");
+    const note = $("sp-status-note");
+    const noteLabel = $("sp-status-note-label");
+    const noteText = $("sp-status-note-text");
+    const steps = $("sp-setup-steps");
+    const redirBtn = $("copy-sp-redirect");
+    const cidInput = $("sp-client-id");
+    const connectBtn = $("btn-sp-connect");
+    const disconnectBtn = $("btn-sp-disconnect");
+    const devSection = $("sp-device-section");
+
+    if (badge) {
+      if (sp.connected) {
+        badge.className = "badge badge-good";
+        badge.textContent = sp.account_name ? `Connected · ${sp.account_name}` : "Connected";
+      } else if (sp.last_error) {
+        badge.className = "badge badge-caution";
+        badge.textContent = "Reconnect needed";
+      } else {
+        badge.className = "badge badge-nominal";
+        badge.textContent = "Not connected";
+      }
+    }
+    if (acctMeta) {
+      if (sp.connected && sp.product) {
+        acctMeta.textContent = sp.product === "premium" ? "Spotify Premium" : `Plan: ${sp.product}`;
+        acctMeta.hidden = false;
+      } else {
+        acctMeta.textContent = "";
+        acctMeta.hidden = true;
+      }
+    }
+    if (note && noteLabel && noteText) {
+      if (!sp.connected && sp.last_error) {
+        noteLabel.textContent = "Reconnect needed:";
+        noteText.textContent = sp.last_error;
+        note.hidden = false;
+      } else if (sp.connected && sp.product && sp.product !== "premium") {
+        noteLabel.textContent = "Premium required:";
+        noteText.textContent = "Spotify Premium is required for remote Connect shuffle; playlists will launch directly on TV.";
+        note.hidden = false;
+      } else {
+        note.hidden = true;
+      }
+    }
+    if (steps) steps.hidden = Boolean(sp.connected);
+    if (redirBtn) {
+      const redir = sp.redirect_uri || "";
+      redirBtn.dataset.copy = redir;
+      redirBtn.textContent = redir || "Unavailable";
+      const lbl = redir ? `Copy Spotify redirect URI ${redir}` : "Copy Spotify redirect URI";
+      redirBtn.setAttribute("aria-label", lbl);
+      redirBtn.title = lbl;
+    }
+    if (cidInput && document.activeElement !== cidInput && !spClientIdDirty) {
+      cidInput.value = sp.client_id || "";
+    }
+    if (connectBtn) connectBtn.textContent = sp.connected ? "Reconnect Spotify" : "Connect Spotify";
+    if (disconnectBtn) disconnectBtn.hidden = !sp.connected;
+    if (devSection) {
+      devSection.hidden = !sp.connected;
+      if (sp.connected) {
+        syncSpotifyDeviceMenu(spCachedDevices, sp.device_id || "", sp.device_name || "");
+        if (!spDevicesLoaded) refreshSpotifyDevices({ quiet: true });
+      } else {
+        spDevicesLoaded = false;
+        spCachedDevices = [];
+        const hint = $("sp-device-hint");
+        if (hint) { hint.textContent = ""; hint.hidden = true; }
+      }
+    }
+  }
+
+  $("btn-sp-connect")?.addEventListener("click", () => {
+    const input = $("sp-client-id");
+    const cid = (input?.value || "").trim();
+    if (!/^[A-Za-z0-9]{1,128}$/.test(cid)) {
+      setFieldError("sp-client-id", "sp-client-id-err", "Enter a valid alphanumeric Spotify Client ID");
+      input?.focus();
+      return;
+    }
+    setFieldError("sp-client-id", "sp-client-id-err", "");
+    spClientIdDirty = false;
+    withButtonLoading($("btn-sp-connect"), "Connecting…", async () => {
+      const data = await api("/api/spotify/auth/start", { client_id: cid }, "POST", { silent: true });
+      if (data.authorize_url) window.location.assign(data.authorize_url);
+    });
+  });
+
+  $("btn-sp-disconnect")?.addEventListener("click", () => {
+    spClientIdDirty = false;
+    spDevicesLoaded = false;
+    spCachedDevices = [];
+    withButtonLoading($("btn-sp-disconnect"), "Disconnecting…", () =>
+      api("/api/spotify/disconnect", {}, "POST")
+    );
+  });
+
+  $("btn-sp-devices-refresh")?.addEventListener("click", () => {
+    withButtonLoading($("btn-sp-devices-refresh"), "Refreshing…", () => refreshSpotifyDevices({ quiet: false }));
+  });
+
+  $("sp-device-id")?.addEventListener("change", () => {
+    const devId = $("sp-device-id").value || "";
+    const opt = Array.from($("sp-device-menu").querySelectorAll(".dropdown-item")).find((o) => o.dataset.value === devId);
+    const devName = devId && opt ? (opt.dataset.label || "") : "";
+    api("/api/spotify/config", { device_id: devId, device_name: devName }, "PATCH");
+  });
+
   /* ---- Safe DOM Rendering (Zero innerHTML with Untrusted Data) ---- */
   function render(s) {
     state = s;
@@ -2540,6 +2771,10 @@
       }
     }
 
+    // Spotify Connect state & media composer shuffle note
+    renderSpotifyConnect(s.spotify || null);
+    syncMediaComposer();
+
     // Logs sync (refresh full structured logs when marker changes while viewing Logs)
     const topEv = (s.events && s.events[0]) || null;
     const marker = `${s.log_count || 0}:${topEv ? (topEv.id || topEv.time) : ""}`;
@@ -2547,6 +2782,30 @@
       lastLogMarker = marker;
       if (activeTab === "logs") fetchLogs(false);
     }
+  }
+
+  function handleInitialLocationState() {
+    try {
+      const url = new URL(window.location.href);
+      const spParam = url.searchParams.get("spotify");
+      const spErr = url.searchParams.get("spotify_error");
+      if (spParam === "connected") {
+        showToast("Spotify connected", "good");
+        selectTab("media");
+        url.searchParams.delete("spotify");
+        url.hash = "#media";
+        history.replaceState(null, "", url.pathname + (url.search || "") + url.hash);
+      } else if (spErr !== null) {
+        showToast(spErr || "Spotify authorization failed", "danger");
+        selectTab("media");
+        url.searchParams.delete("spotify_error");
+        url.hash = "#media";
+        history.replaceState(null, "", url.pathname + (url.search || "") + url.hash);
+      } else if (url.hash) {
+        const hashTab = url.hash.slice(1).toLowerCase();
+        if (TABS.includes(hashTab)) selectTab(hashTab);
+      }
+    } catch {}
   }
 
   async function refresh(full = false) {
@@ -2557,6 +2816,7 @@
     } catch {}
   }
 
+  handleInitialLocationState();
   refresh(true);
   setInterval(() => {
     if (!document.hidden) refresh(false);

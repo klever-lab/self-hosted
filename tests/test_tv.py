@@ -73,7 +73,7 @@ class TVServerUnitTests(unittest.TestCase):
         self.assertEqual(tv_server.sanitize_thumbnail_url('https://evilscdn.co/a.png'), '')
         self.assertEqual(tv_server.sanitize_thumbnail_url('https://evil.example/a.png'), '')
 
-    def test_fetch_spotify_playlist_track_and_non_repeating_pick(self):
+    def test_fetch_spotify_embed_track_count_and_non_repeating_pick(self):
         embed_payload = {
             'props': {
                 'pageProps': {
@@ -83,6 +83,7 @@ class TVServerUnitTests(unittest.TestCase):
                                 'trackList': [
                                     {'uri': 'spotify:track:1111111111111111111111', 'title': 'Track One'},
                                     {'uri': 'spotify:track:2222222222222222222222', 'title': 'Track Two'},
+                                    {'uri': 'spotify:track:3333333333333333333333', 'title': 'Track Three'},
                                 ]
                             }
                         }
@@ -107,11 +108,16 @@ class TVServerUnitTests(unittest.TestCase):
                 return False
 
         with patch.object(tv_server.urllib.request, 'urlopen', return_value=FakeResp()):
-            uri, title = tv_server.fetch_spotify_playlist_track(
-                '032dDV9gW2AntcpPfOAoaS', last_uri='spotify:track:1111111111111111111111',
-            )
-        self.assertEqual(uri, 'spotify:track:2222222222222222222222')
-        self.assertEqual(title, 'Track Two')
+            count = tv_server.fetch_spotify_embed_track_count('playlist', '032dDV9gW2AntcpPfOAoaS')
+        self.assertEqual(count, 3)
+        self.assertEqual(
+            tv_server.pick_non_repeating(['a', 'b'], shuffle=True, last_item='a'),
+            'b',
+        )
+        self.assertEqual(
+            tv_server._pick_spotify_offset(2, last_item='spotify:playlist:032dDV9gW2AntcpPfOAoaS#pos:0'),
+            1,
+        )
 
     def test_pick_alarm_source_shuffle_and_sequence(self):
         alarm = {
@@ -778,6 +784,7 @@ class TVServerUnitTests(unittest.TestCase):
             calls_ok = []
             with (
                 patch.object(tv_server, 'DATA_DIR', data),
+                patch.object(tv_server, 'SPOTIFY_FILE', data / 'spotify.json'),
                 patch.object(tv_server, 'ALARMS_FILE', alarms_file),
                 patch.object(tv_server, 'EVENTS_FILE', data / 'events.json'),
                 patch.object(tv_server, 'ensure_power_on', return_value=True),
@@ -823,6 +830,7 @@ class TVServerUnitTests(unittest.TestCase):
 
             with (
                 patch.object(tv_server, 'DATA_DIR', data),
+                patch.object(tv_server, 'SPOTIFY_FILE', data / 'spotify.json'),
                 patch.object(tv_server, 'ALARMS_FILE', alarms_file),
                 patch.object(tv_server, 'EVENTS_FILE', data / 'events.json'),
                 patch.object(tv_server, 'ensure_power_on', return_value=True),
@@ -838,6 +846,285 @@ class TVServerUnitTests(unittest.TestCase):
             saved_fail = json.loads(alarms_file.read_text(encoding='utf-8'))['wake']
             self.assertEqual(saved_fail['last_source_index'], 1)
             self.assertEqual(saved_fail['last_items'], {'1': 'spotify:track:2gKewcQZEV1fqoWH81RUDk'})
+
+
+    def test_spotify_connect_shuffle_non_shuffle_and_fallback(self):
+        playlist_uri = 'spotify:playlist:032dDV9gW2AntcpPfOAoaS'
+
+        class FakeAPIResp:
+            def __init__(self, url, payload, status=200):
+                self._url = url
+                self._payload = payload
+                self.status = status
+            def geturl(self):
+                return self._url
+            def read(self, _n=-1):
+                return self._payload
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp)
+            sp_file = data / 'spotify.json'
+            ev_file = data / 'events.json'
+            sp_file.write_text(json.dumps({
+                'client_id': 'testclient123456',
+                'access_token': 'tok-access-secret',
+                'refresh_token': 'tok-refresh-secret',
+                'expires_at': 9999999999.0,
+                'product': 'premium',
+                'account_name': 'Kian',
+            }), encoding='utf-8')
+
+            # 1) Shuffled playlist with Web API track count and device poll retry
+            api_calls = []
+            ecp_calls = []
+            device_polls = [0]
+
+            def fake_urlopen(req, timeout=10):
+                url = req.full_url
+                method = req.get_method()
+                body = json.loads(req.data.decode('utf-8')) if req.data else None
+                api_calls.append((method, url, body))
+                if '/v1/me/player/devices' in url:
+                    device_polls[0] += 1
+                    devs = [] if device_polls[0] == 1 else [
+                        {'id': 'phone-1', 'name': 'Phone', 'type': 'Smartphone', 'is_active': False, 'is_restricted': False},
+                        {'id': 'roku-tv-1', 'name': 'Living Room Roku', 'type': 'TV', 'is_active': False, 'is_restricted': False},
+                    ]
+                    return FakeAPIResp(url, json.dumps({'devices': devs}).encode('utf-8'))
+                if '/v1/playlists/032dDV9gW2AntcpPfOAoaS' in url:
+                    return FakeAPIResp(url, json.dumps({'items': {'total': 2}}).encode('utf-8'))
+                if '/v1/me/player/play' in url or '/v1/me/player/shuffle' in url or '/v1/me/player/next' in url:
+                    return FakeAPIResp(url, b'', status=204)
+                raise AssertionError(f'Unexpected URL: {url}')
+
+            with (
+                patch.object(tv_server, 'DATA_DIR', data),
+                patch.object(tv_server, 'SPOTIFY_FILE', sp_file),
+                patch.object(tv_server, 'EVENTS_FILE', ev_file),
+                patch.object(tv_server, 'ensure_power_on', return_value=False),
+                patch.object(tv_server, 'get_tv_status', return_value={'reachable': True, 'name': 'Hisense Roku TV'}),
+                patch.object(tv_server, 'get_media_player', return_value={'state': 'play'}),
+                patch.object(tv_server, 'ecp_post', side_effect=ecp_calls.append),
+                patch.object(tv_server.urllib.request, 'urlopen', side_effect=fake_urlopen),
+                patch.object(tv_server.time, 'sleep'),
+            ):
+                msg, picked = tv_server.execute_action(
+                    'spotify', playlist_uri, volume=5, verify=True, shuffle=True,
+                    last_item=f'{playlist_uri}#pos:0',
+                )
+
+            self.assertIn('shuffling', msg)
+            self.assertEqual(picked, f'{playlist_uri}#pos:1')
+            self.assertEqual(ecp_calls[0], '/launch/22297')
+            self.assertEqual(ecp_calls[1:36], ['/keypress/VolumeDown'] * 35)
+            self.assertEqual(ecp_calls[36:], ['/keypress/VolumeUp'] * 5)
+            play_call = next(c for c in api_calls if '/v1/me/player/play' in c[1])
+            self.assertEqual(play_call[0], 'PUT')
+            self.assertIn('device_id=roku-tv-1', play_call[1])
+            self.assertEqual(play_call[2], {'context_uri': playlist_uri, 'offset': {'position': 1}})
+            shuf_call = next(c for c in api_calls if '/v1/me/player/shuffle' in c[1])
+            self.assertEqual(shuf_call[0], 'PUT')
+            self.assertIn('state=true', shuf_call[1])
+            self.assertIn('device_id=roku-tv-1', shuf_call[1])
+            self.assertFalse(any('/v1/me/player/next' in c[1] for c in api_calls))
+
+            # 2) Shuffled playlist fallback to POST /next when Web API 403 + embed unavailable
+            api_calls_next = []
+
+            def fake_urlopen_no_count(req, timeout=10):
+                url = req.full_url
+                method = req.get_method()
+                body = json.loads(req.data.decode('utf-8')) if req.data else None
+                api_calls_next.append((method, url, body))
+                if '/v1/me/player/devices' in url:
+                    return FakeAPIResp(url, json.dumps({'devices': [
+                        {'id': 'roku-tv-1', 'name': 'Roku TV', 'type': 'TV', 'is_active': False, 'is_restricted': False},
+                    ]}).encode('utf-8'))
+                if '/v1/playlists/' in url:
+                    raise urllib.error.HTTPError(url, 403, 'Forbidden', {}, io.BytesIO(b'{"error":{"status":403,"message":"Forbidden"}}'))
+                if 'open.spotify.com/embed/' in url:
+                    raise urllib.error.HTTPError(url, 404, 'Not Found', {}, io.BytesIO(b''))
+                if '/v1/me/player/' in url:
+                    return FakeAPIResp(url, b'', status=204)
+                raise AssertionError(f'Unexpected URL: {url}')
+
+            with (
+                patch.object(tv_server, 'DATA_DIR', data),
+                patch.object(tv_server, 'SPOTIFY_FILE', sp_file),
+                patch.object(tv_server, 'EVENTS_FILE', ev_file),
+                patch.object(tv_server, 'ensure_power_on', return_value=False),
+                patch.object(tv_server, 'get_tv_status', return_value={'reachable': True, 'name': 'Roku TV'}),
+                patch.object(tv_server, 'ecp_post'),
+                patch.object(tv_server.urllib.request, 'urlopen', side_effect=fake_urlopen_no_count),
+                patch.object(tv_server.time, 'sleep'),
+            ):
+                msg_n, picked_n = tv_server.execute_action('spotify', playlist_uri, shuffle=True)
+
+            self.assertEqual(picked_n, playlist_uri)
+            self.assertIn('shuffling', msg_n)
+            play_n = next(c for c in api_calls_next if '/v1/me/player/play' in c[1])
+            self.assertEqual(play_n[2], {'context_uri': playlist_uri})
+            self.assertTrue(any('/v1/me/player/shuffle?state=true' in c[1] for c in api_calls_next))
+            self.assertTrue(any(c[0] == 'POST' and '/v1/me/player/next' in c[1] for c in api_calls_next))
+
+            # 3) Non-shuffled playlist explicitly disables shuffle
+            api_calls_off = []
+
+            def fake_urlopen_off(req, timeout=10):
+                url = req.full_url
+                method = req.get_method()
+                body = json.loads(req.data.decode('utf-8')) if req.data else None
+                api_calls_off.append((method, url, body))
+                if '/v1/me/player/devices' in url:
+                    return FakeAPIResp(url, json.dumps({'devices': [
+                        {'id': 'roku-tv-1', 'name': 'Roku TV', 'type': 'TV', 'is_active': False, 'is_restricted': False},
+                    ]}).encode('utf-8'))
+                if '/v1/me/player/' in url:
+                    return FakeAPIResp(url, b'', status=204)
+                raise AssertionError(f'Unexpected URL: {url}')
+
+            with (
+                patch.object(tv_server, 'DATA_DIR', data),
+                patch.object(tv_server, 'SPOTIFY_FILE', sp_file),
+                patch.object(tv_server, 'EVENTS_FILE', ev_file),
+                patch.object(tv_server, 'ensure_power_on', return_value=False),
+                patch.object(tv_server, 'get_tv_status', return_value={'reachable': True, 'name': 'Roku TV'}),
+                patch.object(tv_server, 'ecp_post'),
+                patch.object(tv_server.urllib.request, 'urlopen', side_effect=fake_urlopen_off),
+                patch.object(tv_server.time, 'sleep'),
+            ):
+                msg_off, _ = tv_server.execute_action('spotify', playlist_uri, shuffle=False)
+
+            self.assertIn('shuffle off', msg_off)
+            self.assertTrue(any('/v1/me/player/shuffle?state=false' in c[1] for c in api_calls_off))
+
+            # 4) Fallback when device cannot be reached launches full playlist URI (never single track)
+            ecp_fallback = []
+            with (
+                patch.object(tv_server, 'DATA_DIR', data),
+                patch.object(tv_server, 'SPOTIFY_FILE', sp_file),
+                patch.object(tv_server, 'EVENTS_FILE', ev_file),
+                patch.object(tv_server, 'SPOTIFY_DEVICE_POLL_ATTEMPTS', 2),
+                patch.object(tv_server, 'ensure_power_on', return_value=False),
+                patch.object(tv_server, 'get_tv_status', return_value={'reachable': True, 'name': 'Roku TV'}),
+                patch.object(tv_server, 'ecp_post', side_effect=ecp_fallback.append),
+                patch.object(tv_server.urllib.request, 'urlopen', return_value=FakeAPIResp('https://api.spotify.com/v1/me/player/devices', b'{"devices": []}')),
+                patch.object(tv_server.time, 'sleep'),
+            ):
+                msg_fb, picked_fb = tv_server.execute_action('spotify', playlist_uri, shuffle=True)
+
+            self.assertEqual(picked_fb, playlist_uri)
+            self.assertIn('Connect fallback', msg_fb)
+            self.assertEqual(ecp_fallback[0], '/launch/22297')
+            self.assertEqual(
+                ecp_fallback[1],
+                '/launch/22297?contentId=spotify%3Aplaylist%3A032dDV9gW2AntcpPfOAoaS&mediaType=music',
+            )
+            events = json.loads(ev_file.read_text(encoding='utf-8'))
+            self.assertTrue(any(e.get('level') == 'warn' and e.get('source') == 'spotify:connect' for e in events))
+
+            # 5) Unlinked Spotify launches full playlist URI directly and logs warning
+            sp_file.unlink()
+            ecp_unlinked = []
+            with (
+                patch.object(tv_server, 'DATA_DIR', data),
+                patch.object(tv_server, 'SPOTIFY_FILE', sp_file),
+                patch.object(tv_server, 'EVENTS_FILE', ev_file),
+                patch.object(tv_server, 'ensure_power_on', return_value=False),
+                patch.object(tv_server, 'ecp_post', side_effect=ecp_unlinked.append),
+                patch.object(tv_server.time, 'sleep'),
+            ):
+                msg_un, picked_un = tv_server.execute_action('spotify', playlist_uri, shuffle=True)
+
+            self.assertEqual(picked_un, playlist_uri)
+            self.assertIn(playlist_uri, msg_un)
+            self.assertEqual(
+                ecp_unlinked,
+                ['/launch/22297?contentId=spotify%3Aplaylist%3A032dDV9gW2AntcpPfOAoaS&mediaType=music'],
+            )
+
+    def test_spotify_token_refresh_rotation_and_invalid_grant(self):
+        class FakeResp:
+            def __init__(self, url, payload):
+                self._url = url
+                self._payload = payload
+            def geturl(self):
+                return self._url
+            def read(self, _n=-1):
+                return self._payload
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp)
+            sp_file = data / 'spotify.json'
+            sp_file.write_text(json.dumps({
+                'client_id': 'clientabc123',
+                'access_token': 'old-access',
+                'refresh_token': 'old-refresh',
+                'expires_at': 100.0,
+                'product': 'premium',
+            }), encoding='utf-8')
+
+            def fake_refresh(req, timeout=10):
+                body = req.data.decode('utf-8')
+                self.assertIn('grant_type=refresh_token', body)
+                self.assertIn('refresh_token=old-refresh', body)
+                return FakeResp(
+                    'https://accounts.spotify.com/api/token',
+                    json.dumps({
+                        'access_token': 'new-access-secret',
+                        'refresh_token': 'rotated-refresh-secret',
+                        'expires_in': 3600,
+                    }).encode('utf-8'),
+                )
+
+            with (
+                patch.object(tv_server, 'DATA_DIR', data),
+                patch.object(tv_server, 'SPOTIFY_FILE', sp_file),
+                patch.object(tv_server.urllib.request, 'urlopen', side_effect=fake_refresh),
+            ):
+                tok, _ = tv_server._get_valid_spotify_token()
+            self.assertEqual(tok, 'new-access-secret')
+            saved = json.loads(sp_file.read_text(encoding='utf-8'))
+            self.assertEqual(saved['refresh_token'], 'rotated-refresh-secret')
+
+            # invalid_grant clears tokens, sets last_error, and playback falls back cleanly
+            saved['expires_at'] = 100.0
+            sp_file.write_text(json.dumps(saved), encoding='utf-8')
+
+            def fake_invalid_grant(req, timeout=10):
+                raise urllib.error.HTTPError(
+                    req.full_url, 400, 'Bad Request', {},
+                    io.BytesIO(b'{"error":"invalid_grant","error_description":"Refresh token revoked"}'),
+                )
+
+            ecp_calls = []
+            with (
+                patch.object(tv_server, 'DATA_DIR', data),
+                patch.object(tv_server, 'SPOTIFY_FILE', sp_file),
+                patch.object(tv_server, 'EVENTS_FILE', data / 'events.json'),
+                patch.object(tv_server, 'ensure_power_on', return_value=False),
+                patch.object(tv_server, 'ecp_post', side_effect=ecp_calls.append),
+                patch.object(tv_server.urllib.request, 'urlopen', side_effect=fake_invalid_grant),
+                patch.object(tv_server.time, 'sleep'),
+            ):
+                msg, picked = tv_server.execute_action('spotify', 'spotify:playlist:032dDV9gW2AntcpPfOAoaS', shuffle=True)
+                after_revoked = tv_server.get_spotify_status()
+            self.assertIn('Connect fallback', msg)
+            self.assertEqual(picked, 'spotify:playlist:032dDV9gW2AntcpPfOAoaS')
+            self.assertEqual(
+                ecp_calls[1],
+                '/launch/22297?contentId=spotify%3Aplaylist%3A032dDV9gW2AntcpPfOAoaS&mediaType=music',
+            )
+            self.assertFalse(after_revoked['connected'])
+            self.assertTrue(after_revoked['last_error'])
 
 
 class TVServerHTTPAndCLITests(unittest.TestCase):
@@ -891,6 +1178,8 @@ class TVServerHTTPAndCLITests(unittest.TestCase):
             patch.object(tv_server, 'PRESETS_FILE', data / 'presets.json'),
             patch.object(tv_server, 'EVENTS_FILE', data / 'events.json'),
             patch.object(tv_server, 'META_CACHE_FILE', data / 'meta_cache.json'),
+            patch.object(tv_server, 'SPOTIFY_FILE', data / 'spotify.json'),
+            patch.object(tv_server, 'SPOTIFY_PKCE_STATES', {}),
             patch.object(tv_server, 'APP_ICON_CACHE', {}),
             patch.object(tv_server, 'APP_DIR', ROOT / 'apps/tv'),
             patch.object(tv_server, 'resolve_media_preview', side_effect=fake_preview),
@@ -1255,3 +1544,156 @@ class TVServerHTTPAndCLITests(unittest.TestCase):
             headers={'Content-Type': 'application/json', 'Sec-Fetch-Site': 'cross-site'},
         )
         self.assertEqual(st_csrf, 403)
+
+    def test_spotify_oauth_pkce_endpoints_and_redaction(self):
+        import urllib.parse
+
+        # 1) Redirect URI derivation: loopback http vs ts.net / X-Forwarded-Proto https
+        st_loop, _, body_loop = self.raw_request('GET', '/api/spotify/status')
+        self.assertEqual(st_loop, 200)
+        loop_data = json.loads(body_loop)
+        self.assertTrue(loop_data['redirect_uri'].startswith('http://127.0.0.1:'))
+        self.assertTrue(loop_data['redirect_uri'].endswith('/api/spotify/callback'))
+        self.assertFalse(loop_data['connected'])
+
+        st_ts, _, body_ts = self.raw_request(
+            'GET', '/api/spotify/status',
+            headers={'Host': 'tv.tail3a78b9.ts.net', 'X-Forwarded-Proto': 'https'},
+        )
+        self.assertEqual(st_ts, 200)
+        self.assertEqual(json.loads(body_ts)['redirect_uri'], 'https://tv.tail3a78b9.ts.net/api/spotify/callback')
+
+        # 2) auth/start validates client_id
+        st_bad_cid, _, _ = self.raw_request(
+            'POST', '/api/spotify/auth/start',
+            json.dumps({'client_id': 'bad id!'}).encode('utf-8'),
+            headers={'Content-Type': 'application/json'},
+        )
+        self.assertEqual(st_bad_cid, 400)
+
+        st_start, _, body_start = self.raw_request(
+            'POST', '/api/spotify/auth/start',
+            json.dumps({'client_id': 'spotifyclient999'}).encode('utf-8'),
+            headers={'Content-Type': 'application/json'},
+        )
+        self.assertEqual(st_start, 200, body_start)
+        start_data = json.loads(body_start)
+        auth_url = urllib.parse.urlsplit(start_data['authorize_url'])
+        auth_qs = urllib.parse.parse_qs(auth_url.query)
+        self.assertEqual(auth_url.netloc, 'accounts.spotify.com')
+        self.assertEqual(auth_qs['client_id'], ['spotifyclient999'])
+        self.assertEqual(auth_qs['code_challenge_method'], ['S256'])
+        state_val = auth_qs['state'][0]
+        for scope in ('user-read-playback-state', 'user-modify-playback-state', 'playlist-read-private', 'playlist-read-collaborative'):
+            self.assertIn(scope, auth_qs['scope'][0].split())
+
+        # 3) Invalid state rejected without calling token endpoint
+        with patch.object(tv_server.urllib.request, 'urlopen') as mock_open:
+            st_inv, hdr_inv, _ = self.raw_request('GET', '/api/spotify/callback?code=authcode123&state=wrong-state')
+            self.assertEqual(st_inv, 303)
+            self.assertIn('spotify_error=', hdr_inv['Location'])
+            mock_open.assert_not_called()
+
+        # 4) Valid callback exchanges code + verifier, fetches /v1/me, persists 0600 spotify.json
+        class FakeResp:
+            def __init__(self, url, payload):
+                self._url = url
+                self._payload = payload
+            def geturl(self):
+                return self._url
+            def read(self, _n=-1):
+                return self._payload
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+
+        token_req_bodies = []
+
+        def fake_oauth_urlopen(req, timeout=10):
+            if req.full_url == tv_server.SPOTIFY_TOKEN_URL:
+                token_req_bodies.append(req.data.decode('utf-8'))
+                return FakeResp(req.full_url, json.dumps({
+                    'access_token': 'secret-access-token-xyz',
+                    'refresh_token': 'secret-refresh-token-xyz',
+                    'expires_in': 3600,
+                    'scope': 'user-read-playback-state user-modify-playback-state',
+                }).encode('utf-8'))
+            if req.full_url == 'https://api.spotify.com/v1/me':
+                return FakeResp(req.full_url, json.dumps({
+                    'display_name': 'Kian',
+                    'product': 'premium',
+                }).encode('utf-8'))
+            if req.full_url == 'https://api.spotify.com/v1/me/player/devices':
+                return FakeResp(req.full_url, json.dumps({
+                    'devices': [
+                        {'id': 'roku-123', 'name': 'Hisense Roku TV', 'type': 'TV', 'is_active': False, 'is_restricted': False, 'volume_percent': 30},
+                    ]
+                }).encode('utf-8'))
+            raise AssertionError(f'Unexpected URL: {req.full_url}')
+
+        with patch.object(tv_server.urllib.request, 'urlopen', side_effect=fake_oauth_urlopen):
+            st_cb, hdr_cb, _ = self.raw_request('GET', f'/api/spotify/callback?code=authcode123&state={urllib.parse.quote(state_val)}')
+        self.assertEqual(st_cb, 303)
+        self.assertEqual(hdr_cb['Location'], '/?spotify=connected#media')
+        self.assertIn('code_verifier=', token_req_bodies[0])
+
+        sp_file = Path(self.tmp.name) / 'spotify.json'
+        self.assertEqual(sp_file.stat().st_mode & 0o777, 0o600)
+
+        # Replay of same state must be rejected
+        st_replay, hdr_replay, _ = self.raw_request('GET', f'/api/spotify/callback?code=authcode123&state={urllib.parse.quote(state_val)}')
+        self.assertEqual(st_replay, 303)
+        self.assertIn('spotify_error=', hdr_replay['Location'])
+
+        # Expired state must be rejected
+        st_start2, _, body_start2 = self.raw_request(
+            'POST', '/api/spotify/auth/start',
+            json.dumps({'client_id': 'spotifyclient999'}).encode('utf-8'),
+            headers={'Content-Type': 'application/json'},
+        )
+        self.assertEqual(st_start2, 200)
+        exp_state = urllib.parse.parse_qs(urllib.parse.urlsplit(json.loads(body_start2)['authorize_url']).query)['state'][0]
+        tv_server.SPOTIFY_PKCE_STATES[exp_state]['expires_at'] = 1.0
+        st_exp, hdr_exp, _ = self.raw_request('GET', f'/api/spotify/callback?code=authcode999&state={urllib.parse.quote(exp_state)}')
+        self.assertEqual(st_exp, 303)
+        self.assertIn('spotify_error=', hdr_exp['Location'])
+
+        # 5) Devices & config persistence
+        with patch.object(tv_server.urllib.request, 'urlopen', side_effect=fake_oauth_urlopen):
+            st_dev, _, body_dev = self.raw_request('GET', '/api/spotify/devices')
+        self.assertEqual(st_dev, 200)
+        self.assertEqual(json.loads(body_dev)['devices'][0]['id'], 'roku-123')
+
+        st_cfg, _, body_cfg = self.raw_request(
+            'PATCH', '/api/spotify/config',
+            json.dumps({'device_id': 'roku-123', 'device_name': 'Hisense Roku TV'}).encode('utf-8'),
+            headers={'Content-Type': 'application/json'},
+        )
+        self.assertEqual(st_cfg, 200, body_cfg)
+        self.assertEqual(json.loads(body_cfg)['spotify']['device_id'], 'roku-123')
+
+        # 6) Redaction: tokens, auth code, and PKCE verifiers never appear in state, status, or logs
+        _, _, raw_status = self.raw_request('GET', '/api/spotify/status')
+        _, _, raw_state = self.raw_request('GET', '/api/state?fast=1')
+        _, _, raw_logs = self.raw_request('GET', '/api/logs')
+        for secret in ('secret-access-token-xyz', 'secret-refresh-token-xyz', 'authcode123', 'code_verifier'):
+            self.assertNotIn(secret, raw_status.decode('utf-8'))
+            self.assertNotIn(secret, raw_state.decode('utf-8'))
+            self.assertNotIn(secret, raw_logs.decode('utf-8'))
+        state_sp = json.loads(raw_state)['spotify']
+        self.assertTrue(state_sp['connected'])
+        self.assertEqual(state_sp['account_name'], 'Kian')
+        self.assertEqual(state_sp['device_id'], 'roku-123')
+
+        # 7) Disconnect clears tokens cleanly
+        st_disc, _, body_disc = self.raw_request(
+            'POST', '/api/spotify/disconnect', b'{}',
+            headers={'Content-Type': 'application/json'},
+        )
+        self.assertEqual(st_disc, 200, body_disc)
+        self.assertFalse(json.loads(body_disc)['spotify']['connected'])
+
+        st_del, _, body_del = self.raw_request('DELETE', '/api/spotify')
+        self.assertEqual(st_del, 200, body_del)
+        self.assertFalse(json.loads(body_del)['spotify']['connected'])
