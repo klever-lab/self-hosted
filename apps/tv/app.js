@@ -1940,8 +1940,8 @@
     autoPinnedShow = false;
     $("pr-form-title").textContent = "Play & Save";
     $("btn-preset-submit").textContent = "Save";
-    $("btn-preset-submit").className = "btn btn-secondary";
-    $("btn-media-play").className = "btn btn-primary";
+    $("btn-preset-submit").className = "btn btn-primary";
+    $("btn-media-play").className = "btn btn-secondary";
     $("btn-preset-cancel").hidden = true;
     $("pr-name").value = "";
     $("pr-target").value = "";
@@ -2014,15 +2014,13 @@
   }
 
   $("btn-preset-cancel").addEventListener("click", exitPresetEditMode);
-  $("btn-preset-submit").addEventListener("click", saveCurrentPreset);
   $("btn-media-play").addEventListener("click", (e) => {
     e.preventDefault();
     playCurrentMedia();
   });
   $("form-preset").addEventListener("submit", (e) => {
     e.preventDefault();
-    if (editingPresetSlug) saveCurrentPreset();
-    else playCurrentMedia();
+    saveCurrentPreset();
   });
 
   $("form-alarm").addEventListener("submit", (e) => {

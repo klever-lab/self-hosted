@@ -583,6 +583,72 @@ class TVServerUnitTests(unittest.TestCase):
         self.assertIsNone(re.search(r'\sstyle\s*=', html, re.I))
         self.assertNotIn('<select', html.lower())
 
+    def test_media_preset_form_play_precedes_save(self):
+        from html.parser import HTMLParser
+
+        html = (ROOT / 'apps/tv/index.html').read_text(encoding='utf-8')
+
+        class PresetFormButtonParser(HTMLParser):
+            def __init__(self):
+                super().__init__()
+                self.in_form = False
+                self.form_depth = 0
+                self.current_btn = None
+                self.buttons = []
+
+            def handle_starttag(self, tag, attrs):
+                attr_map = dict(attrs)
+                if tag == 'form' and attr_map.get('id') == 'form-preset':
+                    self.in_form = True
+                    self.form_depth = 1
+                    return
+                if self.in_form:
+                    if tag == 'form':
+                        self.form_depth += 1
+                    elif tag == 'button':
+                        self.current_btn = {'attrs': attr_map, 'text': []}
+
+            def handle_data(self, data):
+                if self.current_btn is not None:
+                    self.current_btn['text'].append(data)
+
+            def handle_endtag(self, tag):
+                if self.in_form:
+                    if tag == 'button' and self.current_btn is not None:
+                        self.buttons.append({
+                            'attrs': self.current_btn['attrs'],
+                            'text': ''.join(self.current_btn['text']).strip(),
+                        })
+                        self.current_btn = None
+                    elif tag == 'form':
+                        self.form_depth -= 1
+                        if self.form_depth == 0:
+                            self.in_form = False
+
+        parser = PresetFormButtonParser()
+        parser.feed(html)
+        by_id = {b['attrs'].get('id'): b for b in parser.buttons}
+        order = [b['attrs'].get('id') for b in parser.buttons]
+        self.assertEqual(order, ['btn-preset-cancel', 'btn-media-play', 'btn-preset-submit'])
+
+        play_btn = by_id['btn-media-play']
+        self.assertEqual(play_btn['attrs'].get('type'), 'button')
+        self.assertIn('btn-secondary', play_btn['attrs'].get('class', '').split())
+        self.assertNotIn('btn-primary', play_btn['attrs'].get('class', '').split())
+        self.assertEqual(play_btn['text'], 'Play')
+
+        save_btn = by_id['btn-preset-submit']
+        self.assertEqual(save_btn['attrs'].get('type'), 'submit')
+        self.assertIn('btn-primary', save_btn['attrs'].get('class', '').split())
+        self.assertNotIn('btn-secondary', save_btn['attrs'].get('class', '').split())
+        self.assertEqual(save_btn['text'], 'Save')
+
+        cancel_btn = by_id['btn-preset-cancel']
+        self.assertEqual(cancel_btn['attrs'].get('type'), 'button')
+        self.assertIn('btn-secondary', cancel_btn['attrs'].get('class', '').split())
+        self.assertIn('hidden', cancel_btn['attrs'])
+        self.assertEqual(cancel_btn['text'], 'Cancel')
+
     def test_ensure_power_on_returns_wake_state(self):
         with (
             patch.object(tv_server, 'get_device_info', return_value={'power-mode': 'PowerOn'}),
