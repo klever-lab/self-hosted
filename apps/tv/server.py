@@ -13,6 +13,7 @@ import hashlib
 import html as html_lib
 import http.client
 import json
+import math
 import os
 import random
 import re
@@ -444,6 +445,8 @@ def get_tv_status() -> dict:
 
 
 POST_WAKE_AUDIO_SETTLE_S = 3.0
+RUN_VERIFY_TIMEOUT_S = 8.0
+RUN_VERIFY_INTERVAL_S = 0.5
 VOLUME_DOWN_STEPS = 35
 VOLUME_DOWN_DELAY_S = 0.06
 VOLUME_PAUSE_S = 0.15
@@ -616,9 +619,13 @@ def get_spotify_status(headers=None) -> dict:
     }
 
 
-def _safe_spotify_err_text(raw: str, default: str = "Spotify request failed") -> str:
-    cleaned = re.sub(r"[\r\n\t]+", " ", str(raw or "")).strip()
+def _safe_err_text(raw: str, default: str = "Request failed") -> str:
+    cleaned = re.sub(r"[\r\n\t\x00-\x1f\x7f]+", " ", str(raw or "")).strip()
     return cleaned[:200] if cleaned else default
+
+
+def _safe_spotify_err_text(raw: str, default: str = "Spotify request failed") -> str:
+    return _safe_err_text(raw, default=default)
 
 
 def _parse_spotify_http_error(exc: urllib.error.HTTPError) -> tuple[str, str, str]:
@@ -1839,6 +1846,188 @@ def _with_volume_note(msg: str, vol_err: str) -> str:
     return f"{msg}; {vol_err}" if vol_err else msg
 
 
+def _resolve_expected_app_id(action: str, target: str = "", picked: str = "") -> str:
+    """Resolve the expected Roku app ID for a TV action."""
+    act = action.strip().lower()
+    if act == "spotify":
+        return "22297"
+    if act == "youtube":
+        return "837"
+    if act == "show":
+        return parse_show_target(target)["app_id"]
+    if act == "app":
+        if picked:
+            return picked
+        app_id, _ = resolve_app_id(target)
+        return app_id
+    return ""
+
+
+def _player_has_error(player: dict | None) -> bool:
+    if not isinstance(player, dict):
+        return False
+    err = player.get("error")
+    if isinstance(err, bool):
+        return err
+    return str(err or "").strip().lower() == "true"
+
+
+def _is_media_playing(player: dict | None) -> bool:
+    return isinstance(player, dict) and player.get("state") == "play" and not _player_has_error(player)
+
+
+def _expected_state_label(act: str, expected_app_id: str, expect_playback: bool) -> str:
+    if act == "off":
+        return "power-mode!=PowerOn"
+    if act == "on":
+        return "power-mode=PowerOn"
+    if act == "spotify" and expect_playback:
+        return f"power-mode=PowerOn, app={expected_app_id}, player=play, error=false"
+    if act in ("youtube", "show"):
+        return f"power-mode=PowerOn, app={expected_app_id}, error=false"
+    return f"power-mode=PowerOn, app={expected_app_id}"
+
+
+def _check_tv_run_once(act: str, expected_app_id: str, expect_playback: bool) -> tuple[bool, str, str]:
+    """Query Roku ECP once (outside ECP_LOCK) and return (ok, reason, observed)."""
+    info = get_device_info()
+    power_mode = str(info.get("power-mode", "") or "")
+    if act == "off":
+        observed = f"power-mode={power_mode or 'unknown'}"
+        if power_mode != "PowerOn":
+            return True, "", observed
+        return False, "TV remained PowerOn after PowerOff", observed
+    if act == "on":
+        observed = f"power-mode={power_mode or 'unknown'}"
+        if power_mode == "PowerOn":
+            return True, "", observed
+        return False, f"TV power-mode is '{power_mode or 'unknown'}' instead of 'PowerOn'", observed
+    if power_mode != "PowerOn":
+        return (
+            False,
+            f"TV power-mode is '{power_mode or 'unknown'}' instead of 'PowerOn'",
+            f"power-mode={power_mode or 'unknown'}",
+        )
+    active = get_active_app()
+    active_id = str(active.get("id", "") or "")
+    active_name = str(active.get("name", "") or "")
+    if not expected_app_id:
+        return False, "Missing expected Roku app ID", f"power-mode={power_mode}, app={active_id or 'none'}"
+    if active_id != expected_app_id:
+        app_desc = f"{active_id or 'none'} ({active_name})" if active_name else (active_id or "none")
+        return (
+            False,
+            f"Active app is {app_desc}, expected {expected_app_id}",
+            f"power-mode={power_mode}, app={active_id or 'none'}",
+        )
+    if act == "app" or (act == "spotify" and not expect_playback):
+        return True, "", f"power-mode={power_mode}, app={active_id}"
+    player = get_media_player()
+    player_state = str(player.get("state", "close") or "close")
+    has_err = _player_has_error(player)
+    observed = f"power-mode={power_mode}, app={active_id}, player={player_state}, error={str(has_err).lower()}"
+    if has_err:
+        return False, f"Media player reported error in app {expected_app_id}", observed
+    if act == "spotify" and player_state != "play":
+        return (
+            False,
+            f"Spotify playback unconfirmed (player state '{player_state}', expected 'play')",
+            observed,
+        )
+    return True, "", observed
+
+
+def verify_tv_run(
+    action: str,
+    *,
+    expected_app_id: str = "",
+    expect_playback: bool = False,
+    timeout_s: float | None = None,
+    interval_s: float | None = None,
+) -> dict:
+    """Poll Roku ECP outside ECP_LOCK to verify post-run TV state within bounded timeout."""
+    act = action.strip().lower()
+    if act not in ("off", "on", "spotify", "youtube", "show", "app"):
+        raise ValueError(f"Unknown action: {action}")
+    if not expected_app_id:
+        if act == "spotify":
+            expected_app_id = "22297"
+        elif act == "youtube":
+            expected_app_id = "837"
+    expected_desc = _expected_state_label(act, expected_app_id, expect_playback)
+    timeout = max(0.0, float(RUN_VERIFY_TIMEOUT_S if timeout_s is None else timeout_s))
+    interval = max(0.0, float(RUN_VERIFY_INTERVAL_S if interval_s is None else interval_s))
+    deadline = time.monotonic() + timeout
+    max_polls = 1 if timeout <= 0 else (int(math.ceil(timeout / interval)) + 1 if interval > 0 else 16)
+    last_reason = "Verification timed out"
+    last_observed = "unknown"
+
+    for attempt in range(max_polls):
+        try:
+            ok, reason, observed = _check_tv_run_once(act, expected_app_id, expect_playback)
+            if ok:
+                return {
+                    "ok": True,
+                    "reason": "",
+                    "expected": expected_desc,
+                    "observed": observed,
+                }
+            last_reason = reason
+            last_observed = observed
+        except (OSError, RuntimeError, http.client.HTTPException, ET.ParseError) as exc:
+            err_msg = _safe_err_text(str(exc), "Roku ECP query failed")
+            last_reason = f"ECP error: {err_msg}"
+            last_observed = f"ecp_error={err_msg}"
+        if attempt + 1 >= max_polls:
+            break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        if interval > 0:
+            time.sleep(min(interval, remaining))
+
+    return {
+        "ok": False,
+        "reason": last_reason,
+        "expected": expected_desc,
+        "observed": last_observed,
+    }
+
+
+def _verify_action_run(action: str, target: str = "", picked: str = "") -> dict:
+    act = action.strip().lower()
+    expected_app_id = _resolve_expected_app_id(act, target, picked)
+    expect_playback = act == "spotify" and bool(target.strip())
+    return verify_tv_run(
+        act,
+        expected_app_id=expected_app_id,
+        expect_playback=expect_playback,
+    )
+
+
+def _run_verify_outcome(base_msg: str, ver: dict, details: dict) -> tuple[bool, str, dict, dict]:
+    verified = bool(ver.get("ok"))
+    merged_details = dict(details)
+    merged_details["verified"] = verified
+    if ver.get("expected"):
+        merged_details["expected"] = str(ver["expected"])
+    if ver.get("observed"):
+        merged_details["observed"] = str(ver["observed"])
+    if verified:
+        return True, base_msg, merged_details, {"verified": True}
+    reason = str(ver.get("reason") or "Post-run verification failed")
+    merged_details["verify_reason"] = reason
+    exp = str(ver.get("expected") or "")
+    obs = str(ver.get("observed") or "")
+    verify_error = f"{reason} (expected {exp}, observed {obs})" if (exp or obs) else reason
+    return (
+        False,
+        f"{base_msg} — Verification failed: {verify_error}",
+        merged_details,
+        {"verified": False, "verify_error": verify_error},
+    )
+
+
 def execute_action(
     action: str,
     target: str = "",
@@ -1894,9 +2083,9 @@ def execute_action(
                                 for _ in range(15):
                                     time.sleep(1.0)
                                     try:
-                                        if get_media_player().get("state") == "play":
+                                        if _is_media_playing(get_media_player()):
                                             return _with_volume_note(msg, vol_err), picked
-                                    except (OSError, RuntimeError, ET.ParseError):
+                                    except (OSError, RuntimeError, http.client.HTTPException, ET.ParseError):
                                         continue
                                 if attempt == 0:
                                     msg, picked, _dev_id = _play_spotify_connect_context(
@@ -1934,9 +2123,9 @@ def execute_action(
                                 for _ in range(15):
                                     time.sleep(1.0)
                                     try:
-                                        if get_media_player().get("state") == "play":
+                                        if _is_media_playing(get_media_player()):
                                             return _with_volume_note(f"Spotify playing {uri} (Connect fallback)", vol_err), uri
-                                    except (OSError, RuntimeError, ET.ParseError):
+                                    except (OSError, RuntimeError, http.client.HTTPException, ET.ParseError):
                                         continue
                                 if attempt == 0:
                                     ecp_post(fallback_path)
@@ -1966,9 +2155,9 @@ def execute_action(
                     for _ in range(15):
                         time.sleep(1.0)
                         try:
-                            if get_media_player().get("state") == "play":
+                            if _is_media_playing(get_media_player()):
                                 return _with_volume_note(f"Spotify playing {uri}", vol_err), uri
-                        except (OSError, RuntimeError, ET.ParseError):
+                        except (OSError, RuntimeError, http.client.HTTPException, ET.ParseError):
                             continue
                     if attempt == 0:
                         ecp_post(fallback_path)
@@ -2266,7 +2455,7 @@ def list_presets() -> list[dict]:
         return out
 
 
-def fire_alarm_record(slug: str, source_label: str, *, verify: bool = True) -> str:
+def _fire_alarm_record(slug: str, source_label: str, *, verify: bool = True) -> tuple[str, dict]:
     t0 = time.monotonic()
     with STATE_LOCK:
         alarms = load_json(ALARMS_FILE, {})
@@ -2321,13 +2510,11 @@ def fire_alarm_record(slug: str, source_label: str, *, verify: bool = True) -> s
                 alarms[slug]["last_items"] = items
             save_json(ALARMS_FILE, alarms)
 
-    record_event(
-        source_label,
+    ver = _verify_action_run(chosen["action"], chosen.get("target", ""), picked)
+    ev_ok, ev_msg, details, resp_extra = _run_verify_outcome(
         full_msg,
-        ok=True,
-        category="alarm",
-        duration_ms=round((time.monotonic() - t0) * 1000),
-        details={
+        ver,
+        {
             "alarm": slug,
             "source": f"{idx + 1}/{total_sources} ({mode})",
             "preset": chosen.get("preset_name") or chosen.get("preset_slug") or "",
@@ -2337,19 +2524,34 @@ def fire_alarm_record(slug: str, source_label: str, *, verify: bool = True) -> s
             "volume": volume,
         },
     )
-    return full_msg
+    record_event(
+        source_label,
+        ev_msg,
+        ok=ev_ok,
+        category="alarm",
+        duration_ms=round((time.monotonic() - t0) * 1000),
+        details=details,
+    )
+    return full_msg, resp_extra
 
 
-def run_background_alarm(slug: str, name: str) -> None:
+def fire_alarm_record(slug: str, source_label: str, *, verify: bool = True) -> str:
+    msg, _ = _fire_alarm_record(slug, source_label, verify=verify)
+    return msg
+
+
+def run_background_alarm(slug: str, name: str) -> threading.Thread:
     def _worker():
         try:
             fire_alarm_record(slug, f"alarm:{name}", verify=True)
         except Exception:
             pass
-    threading.Thread(target=_worker, daemon=True).start()
+    th = threading.Thread(target=_worker, daemon=True)
+    th.start()
+    return th
 
 
-def run_background_timer(timer: dict) -> None:
+def run_background_timer(timer: dict) -> threading.Thread:
     def _worker():
         t0 = time.monotonic()
         try:
@@ -2360,19 +2562,25 @@ def run_background_timer(timer: dict) -> None:
                 verify=True,
                 shuffle=bool(timer.get("shuffle", False)),
             )
-            record_event(
-                f"timer:{timer['name']}",
+            ver = _verify_action_run(timer["action"], timer.get("target", ""), picked)
+            ev_ok, ev_msg, details, _ = _run_verify_outcome(
                 msg,
-                ok=True,
-                category="timer",
-                duration_ms=round((time.monotonic() - t0) * 1000),
-                details={
+                ver,
+                {
                     "timer": timer.get("slug", ""),
                     "action": timer.get("action", ""),
                     "target": timer.get("target", ""),
                     "picked_id": picked,
                     "volume": timer.get("volume"),
                 },
+            )
+            record_event(
+                f"timer:{timer['name']}",
+                ev_msg,
+                ok=ev_ok,
+                category="timer",
+                duration_ms=round((time.monotonic() - t0) * 1000),
+                details=details,
             )
         except Exception as exc:
             record_event(
@@ -2388,7 +2596,9 @@ def run_background_timer(timer: dict) -> None:
                     "error": str(exc),
                 },
             )
-    threading.Thread(target=_worker, daemon=True).start()
+    th = threading.Thread(target=_worker, daemon=True)
+    th.start()
+    return th
 
 
 def scheduler_loop() -> None:
@@ -2671,8 +2881,19 @@ class TVHandler(BaseHTTPRequestHandler):
         if act not in ("on", "off"):
             raise ValueError("action must be 'on' or 'off'")
         msg, _ = execute_action(act)
-        record_event("remote:power", msg, category="remote", method="POST", path="/api/power", duration_ms=round((time.monotonic() - t0) * 1000), details={"action": act})
-        return {"ok": True, "message": msg}
+        ver = _verify_action_run(act)
+        ev_ok, ev_msg, details, resp_extra = _run_verify_outcome(msg, ver, {"action": act})
+        record_event(
+            "remote:power",
+            ev_msg,
+            ok=ev_ok,
+            category="remote",
+            method="POST",
+            path="/api/power",
+            duration_ms=round((time.monotonic() - t0) * 1000),
+            details=details,
+        )
+        return {"ok": True, "message": msg, **resp_extra}
 
     def _post_key(self, body: dict) -> dict:
         t0 = time.monotonic()
@@ -2759,16 +2980,23 @@ class TVHandler(BaseHTTPRequestHandler):
             verify=bool(body.get("verify")),
             shuffle=shuffle,
         )
+        ver = _verify_action_run(action, target, picked)
+        ev_ok, ev_msg, details, resp_extra = _run_verify_outcome(
+            msg,
+            ver,
+            {"action": action, "target": target, "picked_id": picked, "volume": vol, "shuffle": shuffle},
+        )
         record_event(
             action,
-            msg,
+            ev_msg,
+            ok=ev_ok,
             category="media",
             method="POST",
             path=f"/api/{action}",
             duration_ms=round((time.monotonic() - t0) * 1000),
-            details={"action": action, "target": target, "picked_id": picked, "volume": vol, "shuffle": shuffle},
+            details=details,
         )
-        return {"ok": True, "message": msg}
+        return {"ok": True, "message": msg, **resp_extra}
 
     def _post_alarm(self, body: dict) -> dict:
         t0 = time.monotonic()
@@ -2999,8 +3227,8 @@ class TVHandler(BaseHTTPRequestHandler):
 
             if m_test := re.fullmatch(r"/api/alarms/([^/]+)/test", path):
                 slug = slugify(urllib.parse.unquote(m_test.group(1)))
-                msg = fire_alarm_record(slug, f"test:{slug}", verify=True)
-                self._send_json(HTTPStatus.OK, {"ok": True, "message": msg})
+                msg, resp_extra = _fire_alarm_record(slug, f"test:{slug}", verify=True)
+                self._send_json(HTTPStatus.OK, {"ok": True, "message": msg, **resp_extra})
                 return
 
             if m_prun := re.fullmatch(r"/api/presets/([^/]+)/run", path):
@@ -3013,16 +3241,23 @@ class TVHandler(BaseHTTPRequestHandler):
                     p["action"], p["target"], volume=p.get("volume"),
                     verify=False, shuffle=bool(p.get("shuffle", False)),
                 )
+                ver = _verify_action_run(p["action"], p["target"], picked)
+                ev_ok, ev_msg, details, resp_extra = _run_verify_outcome(
+                    msg,
+                    ver,
+                    {"slug": slug, "action": p["action"], "target": p["target"], "picked_id": picked, "shuffle": bool(p.get("shuffle", False)), "volume": p.get("volume")},
+                )
                 record_event(
                     f"preset:{p['name']}",
-                    msg,
+                    ev_msg,
+                    ok=ev_ok,
                     category="preset",
                     method="POST",
                     path=path,
                     duration_ms=round((time.monotonic() - t0) * 1000),
-                    details={"slug": slug, "action": p["action"], "target": p["target"], "picked_id": picked, "shuffle": bool(p.get("shuffle", False)), "volume": p.get("volume")},
+                    details=details,
                 )
-                self._send_json(HTTPStatus.OK, {"ok": True, "message": msg})
+                self._send_json(HTTPStatus.OK, {"ok": True, "message": msg, **resp_extra})
                 return
 
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Not found"})

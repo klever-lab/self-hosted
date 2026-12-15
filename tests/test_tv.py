@@ -12,6 +12,7 @@ import threading
 import unittest
 from unittest.mock import patch
 import urllib.error
+import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -854,6 +855,9 @@ class TVServerUnitTests(unittest.TestCase):
                 patch.object(tv_server, 'ALARMS_FILE', alarms_file),
                 patch.object(tv_server, 'EVENTS_FILE', data / 'events.json'),
                 patch.object(tv_server, 'ensure_power_on', return_value=True),
+                patch.object(tv_server, 'get_device_info', return_value={'power-mode': 'PowerOn'}),
+                patch.object(tv_server, 'get_active_app', return_value={'id': '837', 'name': 'YouTube'}),
+                patch.object(tv_server, 'get_media_player', return_value={'state': 'close', 'error': False}),
                 patch.object(tv_server, 'ecp_post', side_effect=calls_ok.append),
                 patch.object(tv_server.time, 'sleep'),
             ):
@@ -900,7 +904,9 @@ class TVServerUnitTests(unittest.TestCase):
                 patch.object(tv_server, 'ALARMS_FILE', alarms_file),
                 patch.object(tv_server, 'EVENTS_FILE', data / 'events.json'),
                 patch.object(tv_server, 'ensure_power_on', return_value=True),
-                patch.object(tv_server, 'get_media_player', return_value={'state': 'play'}),
+                patch.object(tv_server, 'get_device_info', return_value={'power-mode': 'PowerOn'}),
+                patch.object(tv_server, 'get_active_app', return_value={'id': '22297', 'name': 'Spotify Music'}),
+                patch.object(tv_server, 'get_media_player', return_value={'state': 'play', 'error': False}),
                 patch.object(tv_server, 'ecp_post', side_effect=fail_vol),
                 patch.object(tv_server.time, 'sleep'),
             ):
@@ -1192,6 +1198,253 @@ class TVServerUnitTests(unittest.TestCase):
             self.assertFalse(after_revoked['connected'])
             self.assertTrue(after_revoked['last_error'])
 
+    def test_verify_tv_run_success_polling_and_lock_safety(self):
+        # 1) Power on polls until PowerOn and never holds ECP_LOCK
+        lock_states = []
+        dev_responses = iter([
+            {'power-mode': 'DisplayOff'},
+            {'power-mode': 'PowerOn'},
+        ])
+
+        def fake_dev_info():
+            lock_states.append(tv_server.ECP_LOCK.locked())
+            return next(dev_responses)
+
+        with (
+            patch.object(tv_server, 'get_device_info', side_effect=fake_dev_info),
+            patch.object(tv_server.time, 'sleep'),
+        ):
+            res_on = tv_server.verify_tv_run('on')
+        self.assertTrue(res_on['ok'])
+        self.assertEqual(res_on['observed'], 'power-mode=PowerOn')
+        self.assertEqual(lock_states, [False, False])
+
+        # 2) Power off accepts DisplayOff / PowerOff
+        with patch.object(tv_server, 'get_device_info', return_value={'power-mode': 'DisplayOff'}):
+            res_off = tv_server.verify_tv_run('off')
+        self.assertTrue(res_off['ok'])
+
+        # 3) App verifies PowerOn + active app ID
+        with (
+            patch.object(tv_server, 'get_device_info', return_value={'power-mode': 'PowerOn'}),
+            patch.object(tv_server, 'get_active_app', return_value={'id': 'tvinput.hdmi1', 'name': 'Computer'}),
+        ):
+            res_app = tv_server.verify_tv_run('app', expected_app_id='tvinput.hdmi1')
+        self.assertTrue(res_app['ok'])
+
+        # 4) YouTube and Show verify PowerOn + active app ID + media-player error is not True
+        with (
+            patch.object(tv_server, 'get_device_info', return_value={'power-mode': 'PowerOn'}),
+            patch.object(tv_server, 'get_active_app', return_value={'id': '837', 'name': 'YouTube'}),
+            patch.object(tv_server, 'get_media_player', return_value={'state': 'close', 'error': False}),
+        ):
+            res_yt = tv_server.verify_tv_run('youtube')
+        self.assertTrue(res_yt['ok'])
+
+        with (
+            patch.object(tv_server, 'get_device_info', return_value={'power-mode': 'PowerOn'}),
+            patch.object(tv_server, 'get_active_app', return_value={'id': '12', 'name': 'Netflix'}),
+            patch.object(tv_server, 'get_media_player', return_value={'state': 'play', 'error': False}),
+        ):
+            res_show = tv_server.verify_tv_run('show', expected_app_id='12')
+        self.assertTrue(res_show['ok'])
+
+        # 5) Spotify without target (expect_playback=False) does not require state == 'play'
+        with (
+            patch.object(tv_server, 'get_device_info', return_value={'power-mode': 'PowerOn'}),
+            patch.object(tv_server, 'get_active_app', return_value={'id': '22297', 'name': 'Spotify Music'}),
+        ):
+            res_sp_app = tv_server.verify_tv_run('spotify', expect_playback=False)
+        self.assertTrue(res_sp_app['ok'])
+
+        # 6) Spotify with target (expect_playback=True) requires state == 'play' and error is False
+        with (
+            patch.object(tv_server, 'get_device_info', return_value={'power-mode': 'PowerOn'}),
+            patch.object(tv_server, 'get_active_app', return_value={'id': '22297', 'name': 'Spotify Music'}),
+            patch.object(tv_server, 'get_media_player', return_value={'state': 'play', 'error': False}),
+        ):
+            res_sp_play = tv_server.verify_tv_run('spotify', expect_playback=True)
+        self.assertTrue(res_sp_play['ok'])
+
+    def test_verify_tv_run_failures_ecp_errors_and_bounded_timeout(self):
+        # 1) Wrong power states
+        with (
+            patch.object(tv_server, 'get_device_info', return_value={'power-mode': 'DisplayOff'}),
+            patch.object(tv_server.time, 'sleep'),
+        ):
+            res = tv_server.verify_tv_run('on')
+        self.assertFalse(res['ok'])
+        self.assertIn('DisplayOff', res['reason'])
+        self.assertIn('PowerOn', res['expected'])
+
+        with (
+            patch.object(tv_server, 'get_device_info', return_value={'power-mode': 'PowerOn'}),
+            patch.object(tv_server.time, 'sleep'),
+        ):
+            res = tv_server.verify_tv_run('off')
+        self.assertFalse(res['ok'])
+        self.assertIn('PowerOn', res['reason'])
+
+        # 2) Wrong active app for app/youtube/show
+        with (
+            patch.object(tv_server, 'get_device_info', return_value={'power-mode': 'PowerOn'}),
+            patch.object(tv_server, 'get_active_app', return_value={'id': 'Home', 'name': 'Home'}),
+            patch.object(tv_server.time, 'sleep'),
+        ):
+            res_yt = tv_server.verify_tv_run('youtube')
+            res_show = tv_server.verify_tv_run('show', expected_app_id='12')
+            res_app = tv_server.verify_tv_run('app', expected_app_id='tvinput.hdmi1')
+        self.assertFalse(res_yt['ok'])
+        self.assertFalse(res_show['ok'])
+        self.assertFalse(res_app['ok'])
+        self.assertIn('837', res_yt['expected'])
+
+        # 3) Media player error=True on youtube/show/spotify
+        with (
+            patch.object(tv_server, 'get_device_info', return_value={'power-mode': 'PowerOn'}),
+            patch.object(tv_server, 'get_active_app', return_value={'id': '837', 'name': 'YouTube'}),
+            patch.object(tv_server, 'get_media_player', return_value={'state': 'close', 'error': True}),
+            patch.object(tv_server.time, 'sleep'),
+        ):
+            res_err = tv_server.verify_tv_run('youtube')
+        self.assertFalse(res_err['ok'])
+        self.assertIn('error', res_err['reason'].lower())
+
+        # 4) Spotify playback unconfirmed or error=True
+        with (
+            patch.object(tv_server, 'get_device_info', return_value={'power-mode': 'PowerOn'}),
+            patch.object(tv_server, 'get_active_app', return_value={'id': '22297', 'name': 'Spotify Music'}),
+            patch.object(tv_server, 'get_media_player', return_value={'state': 'pause', 'error': False}),
+            patch.object(tv_server.time, 'sleep'),
+        ):
+            res_sp_pause = tv_server.verify_tv_run('spotify', expect_playback=True)
+        self.assertFalse(res_sp_pause['ok'])
+        self.assertIn('pause', res_sp_pause['reason'])
+
+        with (
+            patch.object(tv_server, 'get_device_info', return_value={'power-mode': 'PowerOn'}),
+            patch.object(tv_server, 'get_active_app', return_value={'id': '22297', 'name': 'Spotify Music'}),
+            patch.object(tv_server, 'get_media_player', return_value={'state': 'play', 'error': True}),
+            patch.object(tv_server.time, 'sleep'),
+        ):
+            res_sp_err = tv_server.verify_tv_run('spotify', expect_playback=True)
+        self.assertFalse(res_sp_err['ok'])
+
+        # 5) ECP exceptions are caught, retried, and sanitized on timeout
+        for exc in (
+            OSError('connection\nrefused\tby host'),
+            RuntimeError('Roku ECP GET /query/device-info returned HTTP 503'),
+            http.client.HTTPException('bad status line'),
+            ET.ParseError('syntax error: line 1'),
+        ):
+            with (
+                patch.object(tv_server, 'get_device_info', side_effect=exc),
+                patch.object(tv_server.time, 'sleep'),
+            ):
+                res_exc = tv_server.verify_tv_run('on')
+            self.assertFalse(res_exc['ok'])
+            self.assertNotIn('\n', res_exc['reason'])
+            self.assertNotIn('\t', res_exc['reason'])
+            self.assertIn('ECP error', res_exc['reason'])
+
+        # 6) Real bounded timeout never hangs
+        t_start = tv_server.time.monotonic()
+        with patch.object(tv_server, 'get_device_info', return_value={'power-mode': 'DisplayOff'}):
+            res_bounded = tv_server.verify_tv_run('on', timeout_s=0.05, interval_s=0.01)
+        elapsed = tv_server.time.monotonic() - t_start
+        self.assertFalse(res_bounded['ok'])
+        self.assertLess(elapsed, 0.5)
+
+    def test_alarm_and_timer_post_run_verification_logging(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp)
+            alarms_file = data / 'alarms.json'
+            events_file = data / 'events.json'
+            alarms_file.write_text(
+                json.dumps({
+                    'wake-sp': {
+                        'name': 'Wake Spotify',
+                        'slug': 'wake-sp',
+                        'time': '07:30',
+                        'days': 'daily',
+                        'enabled': True,
+                        'volume': 12,
+                        'source_mode': 'sequence',
+                        'sources': [
+                            {'action': 'spotify', 'target': 'spotify:track:2gKewcQZEV1fqoWH81RUDk', 'shuffle': False},
+                        ],
+                    }
+                }),
+                encoding='utf-8',
+            )
+
+            # 1) Unconfirmed Spotify alarm playback after retry + volume failure logs ok=False without hiding verify error
+            def post_fail_vol(path):
+                if path.startswith('/keypress/Volume'):
+                    raise OSError('audio busy')
+
+            with (
+                patch.object(tv_server, 'DATA_DIR', data),
+                patch.object(tv_server, 'SPOTIFY_FILE', data / 'spotify.json'),
+                patch.object(tv_server, 'ALARMS_FILE', alarms_file),
+                patch.object(tv_server, 'EVENTS_FILE', events_file),
+                patch.object(tv_server, 'ensure_power_on', return_value=False),
+                patch.object(tv_server, 'ecp_post', side_effect=post_fail_vol),
+                patch.object(tv_server, 'get_device_info', return_value={'power-mode': 'PowerOn'}),
+                patch.object(tv_server, 'get_active_app', return_value={'id': '22297', 'name': 'Spotify Music'}),
+                patch.object(tv_server, 'get_media_player', return_value={'state': 'close', 'error': False}),
+                patch.object(tv_server.time, 'sleep'),
+            ):
+                msg = tv_server.fire_alarm_record('wake-sp', 'alarm:Wake Spotify', verify=True)
+
+            self.assertIn('playback unconfirmed', msg)
+            self.assertIn('volume 12 failed', msg)
+            events = json.loads(events_file.read_text(encoding='utf-8'))
+            alarm_ev = next(e for e in events if e['source'] == 'alarm:Wake Spotify')
+            self.assertFalse(alarm_ev['ok'])
+            self.assertEqual(alarm_ev['level'], 'error')
+            self.assertIs(alarm_ev['details']['verified'], False)
+            self.assertIn('Spotify playback unconfirmed', alarm_ev['details']['verify_reason'])
+            self.assertTrue(alarm_ev['details']['expected'])
+            self.assertTrue(alarm_ev['details']['observed'])
+            vol_ev = next(e for e in events if e['source'] == 'remote:volume')
+            self.assertFalse(vol_ev['ok'])
+
+            # 2) Successful background timer logs ok=True with details['verified'] is True and exits thread cleanly
+            events_file.write_text('[]', encoding='utf-8')
+            with (
+                patch.object(tv_server, 'DATA_DIR', data),
+                patch.object(tv_server, 'EVENTS_FILE', events_file),
+                patch.object(tv_server, 'ecp_post'),
+                patch.object(tv_server, 'get_device_info', return_value={'power-mode': 'DisplayOff'}),
+                patch.object(tv_server.time, 'sleep'),
+            ):
+                th_ok = tv_server.run_background_timer({'name': 'Sleep', 'slug': 'sleep', 'action': 'off', 'target': ''})
+                th_ok.join(timeout=2.0)
+            self.assertFalse(th_ok.is_alive())
+            timer_events = json.loads(events_file.read_text(encoding='utf-8'))
+            self.assertTrue(timer_events[0]['ok'])
+            self.assertEqual(timer_events[0]['level'], 'info')
+            self.assertIs(timer_events[0]['details']['verified'], True)
+
+            # 3) Failed background timer (TV stayed PowerOn after off) logs ok=False error event
+            events_file.write_text('[]', encoding='utf-8')
+            with (
+                patch.object(tv_server, 'DATA_DIR', data),
+                patch.object(tv_server, 'EVENTS_FILE', events_file),
+                patch.object(tv_server, 'ecp_post'),
+                patch.object(tv_server, 'get_device_info', return_value={'power-mode': 'PowerOn'}),
+                patch.object(tv_server.time, 'sleep'),
+            ):
+                th_fail = tv_server.run_background_timer({'name': 'Sleep', 'slug': 'sleep', 'action': 'off', 'target': ''})
+                th_fail.join(timeout=2.0)
+            self.assertFalse(th_fail.is_alive())
+            timer_fail_events = json.loads(events_file.read_text(encoding='utf-8'))
+            self.assertFalse(timer_fail_events[0]['ok'])
+            self.assertEqual(timer_fail_events[0]['level'], 'error')
+            self.assertIs(timer_fail_events[0]['details']['verified'], False)
+            self.assertIn('PowerOn', timer_fail_events[0]['details']['verify_reason'])
+
 
 class TVServerHTTPAndCLITests(unittest.TestCase):
     def setUp(self):
@@ -1237,6 +1490,36 @@ class TVServerHTTPAndCLITests(unittest.TestCase):
                 }
             return None
 
+        tv_state = {
+            'power_mode': 'PowerOn',
+            'active_app': {'id': '22297', 'name': 'Spotify Music'},
+            'player': {'state': 'play', 'error': False, 'position_ms': 1000, 'duration_ms': 0},
+        }
+        self.tv_state = tv_state
+        app_names = {
+            '22297': 'Spotify Music',
+            '837': 'YouTube',
+            '551012': 'Apple TV',
+            'tvinput.hdmi1': 'Computer',
+            '12': 'Netflix',
+            '13': 'Prime Video',
+            '151908': 'The Roku Channel',
+        }
+
+        def fake_ecp_post(path: str):
+            if path == '/keypress/PowerOff':
+                tv_state['power_mode'] = 'DisplayOff'
+            elif path == '/keypress/PowerOn':
+                tv_state['power_mode'] = 'PowerOn'
+            elif path.startswith('/launch/'):
+                tv_state['power_mode'] = 'PowerOn'
+                launched_id = path[len('/launch/'):].split('?', 1)[0]
+                tv_state['active_app'] = {
+                    'id': launched_id,
+                    'name': app_names.get(launched_id, launched_id),
+                }
+                tv_state['player'] = {'state': 'play', 'error': False, 'position_ms': 1000, 'duration_ms': 0}
+
         patches = [
             patch.object(tv_server, 'DATA_DIR', data),
             patch.object(tv_server, 'ALARMS_FILE', data / 'alarms.json'),
@@ -1260,8 +1543,10 @@ class TVServerHTTPAndCLITests(unittest.TestCase):
                 {'id': '551012', 'type': 'appl', 'name': 'Apple TV'},
             ]),
             patch.object(tv_server, 'ensure_power_on', return_value=None),
-            patch.object(tv_server, 'get_media_player', return_value={'state': 'play', 'error': False, 'position_ms': 1000, 'duration_ms': 0}),
-            patch.object(tv_server, 'ecp_post', return_value=None),
+            patch.object(tv_server, 'get_device_info', side_effect=lambda: {'power-mode': tv_state['power_mode'], 'user-device-name': 'Test TV'}),
+            patch.object(tv_server, 'get_active_app', side_effect=lambda: dict(tv_state['active_app'])),
+            patch.object(tv_server, 'get_media_player', side_effect=lambda: dict(tv_state['player'])),
+            patch.object(tv_server, 'ecp_post', side_effect=fake_ecp_post),
         ]
         for p in patches:
             p.start()
@@ -1763,3 +2048,175 @@ class TVServerHTTPAndCLITests(unittest.TestCase):
         st_del, _, body_del = self.raw_request('DELETE', '/api/spotify')
         self.assertEqual(st_del, 200, body_del)
         self.assertFalse(json.loads(body_del)['spotify']['connected'])
+
+    def test_post_run_verification_success_all_actions_and_endpoints(self):
+        # Power on & off
+        for act in ('on', 'off'):
+            st, _, raw = self.raw_request(
+                'POST', '/api/power', json.dumps({'action': act}).encode('utf-8'),
+                headers={'Content-Type': 'application/json'},
+            )
+            self.assertEqual(st, 200, raw)
+            payload = json.loads(raw)
+            self.assertTrue(payload['ok'])
+            self.assertIs(payload['verified'], True)
+            self.assertNotIn('verify_error', payload)
+
+        # Direct media playback via /api/play and /api/app across app, youtube, show, spotify
+        for path, body in (
+            ('/api/app', {'target': 'hdmi1'}),
+            ('/api/play', {'target': 'https://youtu.be/dQw4w9WgXcQ'}),
+            ('/api/play', {'target': 'https://tv.apple.com/us/show/severance/umc.cmc.1srk2goyh2q2zdxcx605w8vtx'}),
+            ('/api/play', {'target': 'https://open.spotify.com/playlist/032dDV9gW2AntcpPfOAoaS'}),
+        ):
+            st, _, raw = self.raw_request(
+                'POST', path, json.dumps(body).encode('utf-8'),
+                headers={'Content-Type': 'application/json'},
+            )
+            self.assertEqual(st, 200, raw)
+            payload = json.loads(raw)
+            self.assertTrue(payload['ok'])
+            self.assertIs(payload['verified'], True)
+
+        # Preset run (default morning-spotify)
+        st_pr, _, raw_pr = self.raw_request(
+            'POST', '/api/presets/morning-spotify/run', b'{}',
+            headers={'Content-Type': 'application/json'},
+        )
+        self.assertEqual(st_pr, 200, raw_pr)
+        self.assertIs(json.loads(raw_pr)['verified'], True)
+
+        # Alarm test
+        st_al, _, raw_al = self.raw_request(
+            'POST', '/api/alarms',
+            json.dumps({
+                'name': 'Verify OK',
+                'time': '08:00',
+                'days': 'daily',
+                'sources': [{'action': 'youtube', 'target': 'https://youtu.be/dQw4w9WgXcQ'}],
+            }).encode('utf-8'),
+            headers={'Content-Type': 'application/json'},
+        )
+        self.assertEqual(st_al, 200, raw_al)
+        st_test, _, raw_test = self.raw_request(
+            'POST', '/api/alarms/verify-ok/test', b'{}',
+            headers={'Content-Type': 'application/json'},
+        )
+        self.assertEqual(st_test, 200, raw_test)
+        self.assertIs(json.loads(raw_test)['verified'], True)
+
+        _, _, raw_logs = self.raw_request('GET', '/api/logs?limit=50')
+        logs = json.loads(raw_logs)['logs']
+        verified_runs = [e for e in logs if e.get('details') and 'verified' in e['details']]
+        self.assertGreaterEqual(len(verified_runs), 8)
+        self.assertTrue(all(e['ok'] and e['level'] == 'info' and e['details']['verified'] is True for e in verified_runs))
+
+    def test_post_run_verification_failures_log_errors_across_all_endpoints(self):
+        with (
+            patch.object(tv_server, 'RUN_VERIFY_TIMEOUT_S', 0.02),
+            patch.object(tv_server, 'RUN_VERIFY_INTERVAL_S', 0.0),
+            patch.object(tv_server, 'ecp_post', return_value=None),
+        ):
+            # 1) TV stays DisplayOff after /api/power on
+            self.tv_state['power_mode'] = 'DisplayOff'
+            st, _, raw = self.raw_request(
+                'POST', '/api/power', b'{"action":"on"}',
+                headers={'Content-Type': 'application/json'},
+            )
+            self.assertEqual(st, 200, raw)
+            d_on = json.loads(raw)
+            self.assertTrue(d_on['ok'])
+            self.assertIs(d_on['verified'], False)
+            self.assertIn('DisplayOff', d_on['verify_error'])
+
+            # 2) TV stays PowerOn after /api/power off
+            self.tv_state['power_mode'] = 'PowerOn'
+            st, _, raw = self.raw_request(
+                'POST', '/api/power', b'{"action":"off"}',
+                headers={'Content-Type': 'application/json'},
+            )
+            self.assertEqual(st, 200, raw)
+            self.assertIs(json.loads(raw)['verified'], False)
+
+            # 3) Wrong active-app after /api/play (youtube, show, app)
+            self.tv_state['power_mode'] = 'PowerOn'
+            self.tv_state['active_app'] = {'id': 'Home', 'name': 'Home'}
+            for target in (
+                'https://youtu.be/dQw4w9WgXcQ',
+                'https://tv.apple.com/us/show/severance/umc.cmc.1srk2goyh2q2zdxcx605w8vtx',
+                'hdmi1',
+            ):
+                st, _, raw = self.raw_request(
+                    'POST', '/api/play', json.dumps({'target': target}).encode('utf-8'),
+                    headers={'Content-Type': 'application/json'},
+                )
+                self.assertEqual(st, 200, raw)
+                d_play = json.loads(raw)
+                self.assertIs(d_play['verified'], False)
+                self.assertIn('Active app', d_play['verify_error'])
+
+            # 4) media-player error=True after /api/play youtube
+            self.tv_state['active_app'] = {'id': '837', 'name': 'YouTube'}
+            self.tv_state['player'] = {'state': 'close', 'error': True}
+            st, _, raw = self.raw_request(
+                'POST', '/api/play', json.dumps({'target': 'https://youtu.be/dQw4w9WgXcQ'}).encode('utf-8'),
+                headers={'Content-Type': 'application/json'},
+            )
+            self.assertEqual(st, 200, raw)
+            self.assertIs(json.loads(raw)['verified'], False)
+
+            # 5) Unconfirmed Spotify playback on /api/play
+            self.tv_state['active_app'] = {'id': '22297', 'name': 'Spotify Music'}
+            self.tv_state['player'] = {'state': 'close', 'error': False}
+            st, _, raw = self.raw_request(
+                'POST', '/api/play', json.dumps({'target': 'spotify:track:2gKewcQZEV1fqoWH81RUDk'}).encode('utf-8'),
+                headers={'Content-Type': 'application/json'},
+            )
+            self.assertEqual(st, 200, raw)
+            self.assertIs(json.loads(raw)['verified'], False)
+
+            # 6) Preset run with ECP error during verification
+            with patch.object(tv_server, 'get_device_info', side_effect=OSError('proxy unreachable')):
+                st_pr, _, raw_pr = self.raw_request(
+                    'POST', '/api/presets/morning-spotify/run', b'{}',
+                    headers={'Content-Type': 'application/json'},
+                )
+            self.assertEqual(st_pr, 200, raw_pr)
+            d_pr = json.loads(raw_pr)
+            self.assertIs(d_pr['verified'], False)
+            self.assertIn('proxy unreachable', d_pr['verify_error'])
+
+            # 7) Alarm test with wrong active-app
+            st_al, _, _ = self.raw_request(
+                'POST', '/api/alarms',
+                json.dumps({
+                    'name': 'Verify Fail',
+                    'time': '08:05',
+                    'days': 'daily',
+                    'sources': [{'action': 'youtube', 'target': 'https://youtu.be/dQw4w9WgXcQ'}],
+                }).encode('utf-8'),
+                headers={'Content-Type': 'application/json'},
+            )
+            self.assertEqual(st_al, 200)
+            self.tv_state['active_app'] = {'id': 'Home', 'name': 'Home'}
+            st_test, _, raw_test = self.raw_request(
+                'POST', '/api/alarms/verify-fail/test', b'{}',
+                headers={'Content-Type': 'application/json'},
+            )
+            self.assertEqual(st_test, 200, raw_test)
+            d_test = json.loads(raw_test)
+            self.assertIs(d_test['verified'], False)
+            self.assertIn('837', d_test['verify_error'])
+
+        _, _, raw_errs = self.raw_request('GET', '/api/logs?level=error&limit=50')
+        err_logs = json.loads(raw_errs)['logs']
+        err_sources = {e['source'] for e in err_logs}
+        for expected_source in ('remote:power', 'youtube', 'show', 'app', 'spotify', 'preset:Morning Spotify', 'test:verify-fail'):
+            self.assertIn(expected_source, err_sources)
+        for ev in err_logs:
+            self.assertFalse(ev['ok'])
+            self.assertEqual(ev['level'], 'error')
+            self.assertIs(ev['details']['verified'], False)
+            self.assertTrue(ev['details'].get('verify_reason'))
+            self.assertTrue(ev['details'].get('expected'))
+            self.assertTrue(ev['details'].get('observed'))
