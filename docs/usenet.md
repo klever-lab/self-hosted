@@ -19,8 +19,23 @@ It does not require cluster access for searches or cart changes.
 ```
 
 Copy `id` from a search result in place of `RELEASE_ID`. Search defaults to the
-ebook category and one page of 20 results. Use `--category books` or
-`--category all`, `--limit 1..100`, and `--offset N` when needed. Results include
+`ebook` (`7020`) category and one page of 20 results. Use `--category`,
+`--limit 1..100`, and `--offset N` when needed.
+
+Top-level `--category` aliases are `ebook` (`7020`, default), `books` (`7000`),
+`all` (unfiltered), `tv` (`5000`), `movies` (`2000`), `audio` (`3000`),
+`console` (`1000`), and `pc` (`4000`). Subcategory aliases use lowercase
+hyphenated `<parent>-<sub-name>` slugs matching altHUB's `t=caps` IDs (also
+listed in `./althub search --help`):
+
+- `console`: `console-nds` (`1010`), `console-psp` (`1020`), `console-wii` (`1030`), `console-switch` (`1035`), `console-xbox` (`1040`), `console-xbox-360` (`1050`), `console-wiiware-vc` (`1060`), `console-xbox-360-dlc` (`1070`), `console-ps3` (`1080`), `console-xbox-one` (`1090`), `console-ps4` (`1100`)
+- `movies`: `movies-foreign` (`2010`), `movies-other` (`2020`), `movies-sd` (`2030`), `movies-hd` (`2040`), `movies-uhd` (`2045`), `movies-bluray` (`2050`), `movies-3d` (`2060`)
+- `audio`: `audio-mp3` (`3010`), `audio-video` (`3020`), `audio-audiobook` (`3030`), `audio-lossless` (`3040`), `audio-podcast` (`3050`)
+- `pc`: `pc-0day` (`4010`), `pc-iso` (`4020`), `pc-mac` (`4030`), `pc-games` (`4050`)
+- `tv`: `tv-foreign` (`5020`), `tv-sd` (`5030`), `tv-hd` (`5040`), `tv-uhd` (`5045`), `tv-other` (`5050`), `tv-sport` (`5060`), `tv-anime` (`5070`), `tv-documentary` (`5080`)
+- `books`: `books-mags` (`7010`), `books-ebook` (`7020`), `books-comics` (`7030`)
+
+Results include
 sizes, posted dates and public details links. File formats come from the quoted
 filenames in NZB metadata through the separate `files` command; release titles
 are not treated as format evidence. An unparseable filename is reported without

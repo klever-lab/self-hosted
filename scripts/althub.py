@@ -4,6 +4,7 @@ import argparse
 import json
 from pathlib import Path
 import sys
+import textwrap
 
 import requests
 
@@ -26,12 +27,28 @@ def load_api_key():
     return key.strip()
 
 
+class CategoryHelpFormatter(argparse.HelpFormatter):
+    """Keep hyphenated category slugs unbroken when wrapping option help."""
+
+    def _split_lines(self, text, width):
+        return textwrap.wrap(' '.join(text.split()), width, break_on_hyphens=False)
+
+
+def category_help():
+    """Build the --category help text directly from CATEGORIES."""
+    items = ', '.join(f'{name} ({cat_id})' if cat_id is not None else f'{name} (unfiltered)'
+                      for name, cat_id in CATEGORIES.items())
+    return f'Category filter (default: %(default)s): {items}.'
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog='althub', description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
-    search = commands.add_parser('search', help='Search one page; defaults to ebooks.')
+    search = commands.add_parser('search', help='Search one page; defaults to ebooks.',
+                                 formatter_class=CategoryHelpFormatter)
     search.add_argument('query', nargs='+')
-    search.add_argument('--category', choices=CATEGORIES, default='ebook')
+    search.add_argument('--category', choices=tuple(CATEGORIES), default='ebook',
+                        metavar='CATEGORY', help=category_help())
     search.add_argument('--limit', type=lambda value: integer(value, 1, 100), default=20)
     search.add_argument('--offset', type=lambda value: integer(value, 0), default=0)
     files = commands.add_parser('files', help='Inspect NZB file subjects and formats; counts as an NZB grab.')

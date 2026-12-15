@@ -96,6 +96,87 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(empty['results'], [])
         self.assertIsNone(empty['total'])
 
+    def test_all_category_aliases_map_to_expected_newznab_ids(self):
+        expected = {
+            'ebook': '7020',
+            'books': '7000',
+            'all': None,
+            'console': '1000',
+            'console-nds': '1010',
+            'console-psp': '1020',
+            'console-wii': '1030',
+            'console-switch': '1035',
+            'console-xbox': '1040',
+            'console-xbox-360': '1050',
+            'console-wiiware-vc': '1060',
+            'console-xbox-360-dlc': '1070',
+            'console-ps3': '1080',
+            'console-xbox-one': '1090',
+            'console-ps4': '1100',
+            'movies': '2000',
+            'movies-foreign': '2010',
+            'movies-other': '2020',
+            'movies-sd': '2030',
+            'movies-hd': '2040',
+            'movies-uhd': '2045',
+            'movies-bluray': '2050',
+            'movies-3d': '2060',
+            'audio': '3000',
+            'audio-mp3': '3010',
+            'audio-video': '3020',
+            'audio-audiobook': '3030',
+            'audio-lossless': '3040',
+            'audio-podcast': '3050',
+            'pc': '4000',
+            'pc-0day': '4010',
+            'pc-iso': '4020',
+            'pc-mac': '4030',
+            'pc-games': '4050',
+            'tv': '5000',
+            'tv-foreign': '5020',
+            'tv-sd': '5030',
+            'tv-hd': '5040',
+            'tv-uhd': '5045',
+            'tv-other': '5050',
+            'tv-sport': '5060',
+            'tv-anime': '5070',
+            'tv-documentary': '5080',
+            'books-mags': '7010',
+            'books-ebook': '7020',
+            'books-comics': '7030',
+        }
+        self.assertEqual(cli.CATEGORIES, expected)
+        for category, expected_id in expected.items():
+            with self.subTest(category=category):
+                client, adapter = self.client(response(SEARCH))
+                result = client.search('query', category=category)
+                params = parse_qs(urlsplit(adapter.calls[0].url).query)
+                if expected_id is None:
+                    self.assertNotIn('cat', params)
+                else:
+                    self.assertEqual(params['cat'], [expected_id])
+                self.assertEqual(result['category'], category)
+
+    def test_tv_and_subcategory_searches_preserve_human_readable_category(self):
+        cases = [
+            ('ER', 'tv', '5000', 'TV > HD'),
+            ('ER', 'tv-hd', '5040', 'TV > HD'),
+            ('Planet Earth', 'tv-uhd', '5045', 'TV > UHD'),
+            ('Arrival', 'movies-hd', '2040', 'Movies > HD'),
+            ('Dune', 'audio-audiobook', '3030', 'Audio > Audiobook'),
+            ('Watchmen', 'books-comics', '7030', 'Books > Comics'),
+        ]
+        for query, category, expected_id, feed_category in cases:
+            with self.subTest(category=category):
+                feed = SEARCH.replace('<category>Books &gt; Ebook</category>',
+                                      f'<category>{feed_category.replace(">", "&gt;")}</category>')
+                client, adapter = self.client(response(feed))
+                result = client.search(query, category=category)
+                params = parse_qs(urlsplit(adapter.calls[0].url).query)
+                self.assertEqual(params['cat'], [expected_id])
+                self.assertEqual(result['category'], category)
+                self.assertEqual(result['results'][0]['category'], feed_category)
+
     def test_invalid_release_metadata_is_reported_instead_of_dropping_results(self):
         malformed_guid = SEARCH.replace(f'<n:attr name="guid" value="{ID}"/>', '').replace(
             f'<guid>https://api.althub.co.za/details/{ID}</guid>', '<guid>https://[invalid</guid>')
@@ -211,6 +292,46 @@ class CommandTests(unittest.TestCase):
                 self.assertEqual(caught.exception.code, 2)
                 self.assertNotIn(KEY, errors.getvalue())
                 load.assert_not_called()
+
+    def test_cli_category_tv_forwards_cat_5000(self):
+        tv_feed = SEARCH.replace('<category>Books &gt; Ebook</category>', '<category>TV &gt; HD</category>')
+        adapter = MemoryAdapter([response(tv_feed)])
+        with requests.Session() as session:
+            session.mount('https://', adapter)
+            output, errors = io.StringIO(), io.StringIO()
+            with patch.object(cli, 'load_api_key', return_value=KEY), \
+                    patch.object(cli.requests, 'Session', return_value=session), \
+                    redirect_stdout(output), redirect_stderr(errors):
+                status = cli.main(['search', 'ER', '--category', 'tv'])
+        self.assertEqual(status, 0)
+        self.assertEqual(errors.getvalue(), '')
+        params = parse_qs(urlsplit(adapter.calls[0].url).query)
+        self.assertEqual(params['cat'], ['5000'])
+        payload = json.loads(output.getvalue())
+        self.assertEqual(payload['category'], 'tv')
+        self.assertEqual(payload['results'][0]['category'], 'TV > HD')
+
+    def test_cli_search_help_includes_all_mapped_categories(self):
+        output = io.StringIO()
+        with redirect_stdout(output), self.assertRaises(SystemExit) as caught:
+            cli.main(['search', '--help'])
+        self.assertEqual(caught.exception.code, 0)
+        help_text = output.getvalue()
+        for category, cat_id in cli.CATEGORIES.items():
+            self.assertIn(category, help_text)
+            if cat_id is not None:
+                self.assertIn(cat_id, help_text)
+
+    def test_unknown_category_exits_2_with_valid_choices_before_loading_credentials(self):
+        errors = io.StringIO()
+        with patch.object(cli, 'load_api_key') as load, \
+                redirect_stderr(errors), self.assertRaises(SystemExit) as caught:
+            cli.main(['search', 'ER', '--category', 'nonexistent'])
+        self.assertEqual(caught.exception.code, 2)
+        load.assert_not_called()
+        error_text = errors.getvalue()
+        for category in cli.CATEGORIES:
+            self.assertIn(category, error_text)
 
 
 if __name__ == '__main__':
