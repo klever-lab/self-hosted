@@ -40,7 +40,9 @@ and [klever.lol Mail operations](docs/mail.md) for mailbox minting, Cloudflare
 inbound relay setup, Resend outbound verification, and Guaranine workload API access.
 The initial [verification record](docs/verification.md) lists completed checks and
 their limits. See [architecture separation](docs/architecture-separation.md) for the
-ownership boundary between Guaranine, this repository, and standalone application repos.
+ownership boundary between Guaranine, this repository, and standalone application repos,
+and [music clients research](docs/music-clients-research.md) for an evaluation of
+tag-based music streaming and self-hosted library options.
 
 This repository contains configuration and an empty Calibre library template.
 Credentials, VPN profiles, book collections, user databases, and backups live outside Git.
