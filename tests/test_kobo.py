@@ -34,6 +34,17 @@ class MenuContractTests(unittest.TestCase):
                 self.assertGreater(int(value), 0)
                 self.assertLess(int(value), 10000)
 
+    def test_bootstrap_writes_private_book_request_nickelmenu_entry(self):
+        bootstrap = (ROOT / 'integrations/kobo/bootstrap.sh').read_text()
+        self.assertIn('/mnt/onboard/.adds/nm/self-hosted-book-request', bootstrap)
+        self.assertIn(
+            'menu_item :main :Request book :nickel_browser :modal:https://%s/request',
+            bootstrap,
+        )
+        for path in (ROOT / 'integrations/kobo').iterdir():
+            if path.is_file():
+                self.assertNotIn('.ts.net', path.read_text().replace('books.*.ts.net', ''))
+
 
 class KoboCommandTests(unittest.TestCase):
     @classmethod

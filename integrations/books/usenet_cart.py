@@ -12,6 +12,7 @@ from xml.etree import ElementTree
 import requests
 
 from althub_api import AltHub, HOSTS
+from book_requests import REQUESTS_PREFIX, process_usenet_requests
 from book_storage import sha256
 from import_books import put_book, read_secret, sab_jobs, sab_request, usenet_directory, usenet_files
 
@@ -44,6 +45,8 @@ def publish_completed(storage, history, releases, *, stage):
     saved_jobs = set(storage.objects(JOBS))
     completed_count = 0
     incomplete_count = 0
+    job_files_by_nzo = {}
+    failed_jobs_by_nzo = {}
     for job in history:
         if job['status'] != 'Completed' or job['category'] != 'books':
             continue
@@ -57,16 +60,20 @@ def publish_completed(storage, history, releases, *, stage):
             # A restarted pod may have lost a completed but unacknowledged
             # download. Its cart entry is still available to queue again.
             incomplete_count += 1
+            failed_jobs_by_nzo[job_id] = 'Completed Usenet job files are missing on disk.'
             continue
-        digests = sorted({put_book(storage, file) for file in usenet_files(job)})
+        files = {put_book(storage, file): file.name for file in usenet_files(job)}
+        digests = sorted(files)
         if not digests:
             incomplete_count += 1
+            failed_jobs_by_nzo[job_id] = 'Completed Usenet job contained no supported book files.'
             continue
         identifier = job_release(job)
         if identifier and identifier not in releases:
-            save_receipt(storage, RELEASES + identifier + '.json', {'sha256': digests})
+            save_receipt(storage, RELEASES + identifier + '.json', {'sha256': digests, 'files': files})
             releases.add(identifier)
-        save_receipt(storage, job_key, {'release_id': identifier, 'sha256': digests})
+        save_receipt(storage, job_key, {'release_id': identifier, 'sha256': digests, 'files': files})
+        job_files_by_nzo[job_id] = files
         completed_count += 1
     if completed_count:
         print(f'Verified {completed_count} completed Usenet job(s) in OVH.', flush=True)
@@ -75,6 +82,7 @@ def publish_completed(storage, history, releases, *, stage):
         if stage:
             raise RuntimeError(message)
         print(message, flush=True)
+    return job_files_by_nzo, failed_jobs_by_nzo
 
 
 def recoverable_grabs(queue, cart):
@@ -104,7 +112,7 @@ def poll(storage, *, stage=False):
     history = list(sab_jobs('history'))
     releases = {key.removeprefix(RELEASES).removesuffix('.json')
                 for key in storage.objects(RELEASES)}
-    publish_completed(storage, history, releases, stage=stage)
+    job_files_by_nzo, failed_jobs_by_nzo = publish_completed(storage, history, releases, stage=stage)
     if stage:
         with requests.Session() as session:
             althub = AltHub(read_secret('althub-api-key'), session)
@@ -115,7 +123,8 @@ def poll(storage, *, stage=False):
             print(f'Removed {len(grabs)} idle grabs whose releases are still in the cart.', flush=True)
         return
 
-    queue = {job_release(job) for job in sab_jobs('queue')}
+    queue_list = list(sab_jobs('queue'))
+    queue = {job_release(job) for job in queue_list}
     # Give provider failures a cooldown. A lost queue after a pod replacement
     # can be reconstructed from the cart and the persisted OVH receipts.
     recent_failures = {job_release(job) for job in history
@@ -135,3 +144,15 @@ def poll(storage, *, stage=False):
             if result.get('status') is not True or not result.get('nzo_ids'):
                 raise RuntimeError('SABnzbd did not confirm its queued Usenet release')
             print(f'Queued altHUB release {identifier}.', flush=True)
+        if any(key.startswith(REQUESTS_PREFIX) for key in storage.objects(REQUESTS_PREFIX)):
+            process_usenet_requests(
+                storage,
+                althub=althub,
+                sab_request_fn=sab_request,
+                sab_jobs_fn=sab_jobs,
+                history=history,
+                queue=queue_list,
+                releases=releases,
+                job_files_by_nzo=job_files_by_nzo,
+                failed_jobs_by_nzo=failed_jobs_by_nzo,
+            )

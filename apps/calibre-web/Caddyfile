@@ -5,8 +5,17 @@
 
 :8080 {
 	respond /healthz 200
-	reverse_proxy calibre-web:8083 {
-		header_up X-Scheme https
-		header_up X-Forwarded-Proto https
+	@request path /request /request/*
+	handle @request {
+		reverse_proxy calibre-web:8084 {
+			header_up X-Scheme https
+			header_up X-Forwarded-Proto https
+		}
+	}
+	handle {
+		reverse_proxy calibre-web:8083 {
+			header_up X-Scheme https
+			header_up X-Forwarded-Proto https
+		}
 	}
 }

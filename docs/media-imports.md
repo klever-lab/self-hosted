@@ -52,6 +52,26 @@ files in Calibre-Web before repairing `/config/inbox/imports.sqlite3`. With the
 Calibre-Web deployment stopped, record the correct book ID if the upload succeeded.
 Remove the pending row only after confirming the upload did not succeed.
 
+## On-demand book requests
+
+The `calibre-web` pod's `books-inbox` container serves `/request` on port `8084`
+behind the Caddy edge proxy, mounting the Calibre `library` volume read-only at
+`/books` to short-circuit requests for readable EPUB/KEPUB books already in
+`metadata.db`. Request records are persisted under `requests/<request_id>.json`
+in the shared `books-s3` bucket so `sabnzbd` and `calibre-web` coordinate without
+cross-namespace network access or duplicating `althub-api-key`.
+
+While active requests exist, both `books-inbox` workers poll responsively; when
+idle they fall back to the 2-minute interval. For tracked requests, `sabnzbd`
+verifies an `.epub` or `.kepub.epub` member inside the NZB before queuing and
+`calibre-web` verifies ZIP integrity, absence of blocking DRM in
+`META-INF/encryption.xml`, and readable UTF-8 XHTML/HTML chapter text before
+uploading. Any ambiguity, downloader failure, or validation error pauses the
+request in `requests/<request_id>.json` (`status: "paused"`), logs the sanitized
+error to worker stdout, and waits for human review (**Retry** or **Dismiss** on
+`/request`). See [Kobo setup](kobo.md#requesting-books-from-the-reader) for the
+reader workflow.
+
 ## Gutenberg reading list
 
 The fixed [200-book list](../integrations/books/greatest-200.json) follows

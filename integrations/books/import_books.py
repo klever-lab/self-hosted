@@ -14,6 +14,15 @@ from urllib.parse import unquote
 
 import requests
 
+from book_requests import (
+    active_importing_requests,
+    finalize_importing_requests,
+    has_active_requests,
+    pause_requests_for_digest,
+    sanitize_text,
+    start_background_server,
+    validate_epub_readability,
+)
 from book_storage import BookStorage, sha256
 
 DOWNLOADS = Path('/downloads')
@@ -180,6 +189,7 @@ def import_book(calibre, url, ledger, file, digest):
 
 
 def import_inbox(storage):
+    requests_list, by_digest = active_importing_requests(storage)
     with closing(open_ledger(LEDGER)) as ledger, requests.Session() as calibre:
         known = dict(ledger.execute('SELECT sha256, status FROM imports'))
         url = None
@@ -204,11 +214,47 @@ def import_inbox(storage):
             with tempfile.TemporaryDirectory() as temporary:
                 file = Path(temporary) / name
                 storage.download(key, file, digest)
-                if url is None:
-                    url = connect_calibre(calibre)
-                imported += import_book(calibre, url, ledger, file, digest)
+                if digest in by_digest and file.suffix.lower() in ('.epub', '.kepub'):
+                    try:
+                        validate_epub_readability(file)
+                    except ValueError as exc:
+                        pause_requests_for_digest(storage, by_digest[digest], str(exc))
+                        continue
+                try:
+                    if url is None:
+                        url = connect_calibre(calibre)
+                    imported += import_book(calibre, url, ledger, file, digest)
+                except (requests.RequestException, RuntimeError, OSError, ValueError) as exc:
+                    if digest in by_digest:
+                        reason = sanitize_text(str(exc) if type(exc) is RuntimeError else type(exc).__name__,
+                                               default='Calibre-Web upload failed.')
+                        pause_requests_for_digest(storage, by_digest[digest], reason)
+                        continue
+                    raise
         if imported:
             print(f'Imported {imported} new book file(s) from OVH.', flush=True)
+        finalize_importing_requests(storage, ledger, requests_list)
+
+
+def wait_for_next_poll(storage, mode, *, poll_interval=120, active_interval=5, check_interval=10):
+    watch = {'importing'} if mode == 'inbox' else {'queued', 'searching', 'downloading'}
+    try:
+        if has_active_requests(storage, statuses=watch):
+            time.sleep(active_interval)
+            return
+    except (RuntimeError, OSError, ValueError):
+        pass
+    elapsed = 0
+    while elapsed < poll_interval:
+        step = min(check_interval, poll_interval - elapsed)
+        time.sleep(step)
+        elapsed += step
+        if elapsed < poll_interval:
+            try:
+                if has_active_requests(storage, statuses=watch):
+                    return
+            except (RuntimeError, OSError, ValueError):
+                pass
 
 
 def main():
@@ -227,6 +273,7 @@ def main():
             return
         work = poll
     else:
+        start_background_server(storage)
         work = import_inbox
     while True:
         try:
@@ -235,7 +282,7 @@ def main():
             # Paths and HTTP exceptions can include account data.
             details = str(error) if type(error) is RuntimeError else type(error).__name__
             print(f'Books synchronization failed: {details}', flush=True)
-        time.sleep(120)
+        wait_for_next_poll(storage, args.mode)
 
 
 if __name__ == '__main__':

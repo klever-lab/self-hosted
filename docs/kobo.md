@@ -159,5 +159,34 @@ the live status, then retry sync after a restart if the endpoint has been reappl
 The HTTPS proxy supplies `X-Scheme` and forwarded-protocol headers so generated sync
 and download URLs use HTTPS. EPUB-to-KEPUB conversion uses the bundled kepubify binary.
 
+## Requesting books from the reader
+
+The `books` HTTPS service also serves a zero-JavaScript request form at `/request`
+(`https://books.YOUR_TAILNET.ts.net/request`). New Kobo setups run
+`integrations/kobo/bootstrap.sh`, which writes `.adds/nm/self-hosted-book-request`
+using the validated private hostname from `.adds/self-hosted-kobo/books-host`.
+
+On an already-paired Kobo, add `.adds/nm/self-hosted-book-request` over USB or
+direct laptop maintenance with your private Books hostname:
+
+```text
+menu_item :main :Request book :nickel_browser :modal:https://books.YOUR_TAILNET.ts.net/request
+```
+
+1. Enable Wi-Fi and choose **NickelMenu → Request book** to open the modal form.
+2. Enter the **Book title** and optional **Author**, then tap **Request Book**.
+   Books already in Calibre-Web as readable EPUB/KEPUB files show
+   `Ready — Sync Kobo` immediately without queuing a download.
+3. Otherwise the backend resolves canonical metadata via Open Library, verifies an
+   English EPUB or KEPUB inside an altHUB NZB (up to 200 MiB), downloads it via
+   SABnzbd, checks chapter readability and DRM absence, and imports it into
+   Calibre-Web. Tap **Refresh** in the modal to check status.
+4. Any ambiguity, missing EPUB/KEPUB, download error, or DRM/readability failure
+   sets the item to `Paused — Needs Review` with a sanitized error and candidate
+   summary, logs the error in the worker output, and waits for **Retry** or
+   **Dismiss** rather than retrying blindly.
+5. Once an item shows `Ready — Sync Kobo`, close the modal and run Kobo's normal
+   **Sync** to pull the book onto the reader.
+
 See the upstream [Kobo integration guide](https://github.com/janeczku/calibre-web/wiki/Kobo-Integration)
 for model-specific setup and troubleshooting.

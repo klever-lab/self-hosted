@@ -2,8 +2,10 @@
 
 import hashlib
 import json
+from pathlib import Path
 import re
 import subprocess
+import tempfile
 from urllib.parse import quote, urlencode
 from xml.etree import ElementTree
 
@@ -21,12 +23,13 @@ class BookStorage:
             raise ValueError('Invalid Books S3 credentials')
         self.url = f'https://s3.{self.region}.io.cloud.ovh.net/{self.bucket}'
 
-    def request(self, method, key='', *, params=None, source=None, destination=None, headers=(), accept=(200,)):
+    def request(self, method, key='', *, params=None, source=None, destination=None, headers=(), accept=(200,),
+                max_time=3600):
         url = self.url + '/' + quote(key, safe='/') if key else self.url
         if params:
             url += '?' + urlencode(params, quote_via=quote)
         commands = ['curl', '--disable', '--globoff', '--silent', '--show-error', '--noproxy', '*',
-                    '--proto', '=https', '--connect-timeout', '10', '--max-time', '3600',
+                    '--proto', '=https', '--connect-timeout', '10', '--max-time', str(int(max_time)),
                     '--speed-limit', '128', '--speed-time', '60',
                     '--aws-sigv4', f'aws:amz:{self.region}:s3', '--config', '-',
                     '--write-out', '\n%{http_code}']
@@ -34,6 +37,8 @@ class BookStorage:
             commands.extend(['--header', header])
         if method == 'HEAD':
             commands.append('--head')
+        elif method == 'DELETE':
+            commands.extend(['--request', 'DELETE'])
         elif source is not None:
             commands.extend(['--upload-file', str(source)])
         if destination is not None:
@@ -87,6 +92,25 @@ class BookStorage:
         self.request('GET', key, destination=destination)
         if sha256(destination) != digest:
             raise RuntimeError('A Books S3 download did not match its SHA-256')
+
+    def get_text(self, key, *, max_time=15):
+        code, body = self.request('GET', key, accept=(200, 404), max_time=max_time)
+        return None if code == 404 else body
+
+    def put_bytes(self, key, data, *, content_type='application/json', max_time=15):
+        digest = hashlib.sha256(data).hexdigest()
+        with tempfile.TemporaryDirectory() as temporary:
+            payload = Path(temporary) / 'payload'
+            payload.write_bytes(data)
+            headers = [
+                f'x-amz-content-sha256: {digest}',
+                f'x-amz-meta-sha256: {digest}',
+                f'Content-Type: {content_type}',
+            ]
+            self.request('PUT', key, source=payload, headers=headers, accept=(200, 201, 204), max_time=max_time)
+
+    def delete(self, key, *, max_time=15):
+        self.request('DELETE', key, accept=(200, 204, 404), max_time=max_time)
 
 
 def sha256(path):

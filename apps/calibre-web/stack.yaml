@@ -27,7 +27,9 @@ kind: Service
 metadata: {name: calibre-web}
 spec:
   selector: {app: calibre-web}
-  ports: [{name: http, port: 8083, targetPort: 8083}]
+  ports:
+    - {name: http, port: 8083, targetPort: 8083}
+    - {name: request, port: 8084, targetPort: 8084}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -38,7 +40,9 @@ spec:
   ingress:
     - from:
         - podSelector: {matchLabels: {app: edge}}
-      ports: [{protocol: TCP, port: 8083}]
+      ports:
+        - {protocol: TCP, port: 8083}
+        - {protocol: TCP, port: 8084}
   egress:
     - to:
         - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: kube-system}}
@@ -58,7 +62,9 @@ spec:
   policyTypes: [Egress]
   egress:
     - to: [{podSelector: {matchLabels: {app: calibre-web}}}]
-      ports: [{protocol: TCP, port: 8083}]
+      ports:
+        - {protocol: TCP, port: 8083}
+        - {protocol: TCP, port: 8084}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -125,6 +131,7 @@ spec:
           env:
             - {name: CALIBRE_URL, value: 'http://127.0.0.1:8083'}
             - {name: PYTHONDONTWRITEBYTECODE, value: '1'}
+          ports: [{name: request, containerPort: 8084}]
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -133,6 +140,7 @@ spec:
           volumeMounts:
             - {name: scripts, mountPath: /scripts, readOnly: true}
             - {name: config, mountPath: /state, subPath: inbox}
+            - {name: library, mountPath: /books, readOnly: true}
             - {name: book-credentials, mountPath: /credentials, readOnly: true}
             - {name: storage, mountPath: /storage, readOnly: true}
             - {name: inbox-tmp, mountPath: /tmp}

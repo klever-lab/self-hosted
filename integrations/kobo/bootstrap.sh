@@ -62,6 +62,8 @@ awk 'index($0, "# self-hosted-books") == 0' /etc/hosts > "$install_root/state/ho
 printf '%s %s # self-hosted-books\n' "$book_ip" "$book_name" >> "$install_root/state/hosts.new"
 cat "$install_root/state/hosts.new" > /etc/hosts
 rm -f "$install_root/state/hosts.new"
+mkdir -p /mnt/onboard/.adds/nm
+printf 'menu_item :main :Request book :nickel_browser :modal:https://%s/request\n' "$book_name" > /mnt/onboard/.adds/nm/self-hosted-book-request
 if wget -q -T 15 -O /dev/null "https://$book_name/login" > "$onboard/books-check.log" 2>&1; then
   status 'Tailscale connected. Private Books HTTPS is reachable.'
 else
